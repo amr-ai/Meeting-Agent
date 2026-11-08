@@ -1,0 +1,175 @@
+import asyncio
+import re
+import time
+import unicodedata
+
+
+def normalize(text: str) -> str:
+    return ''.join(c for c in unicodedata.normalize('NFKD', text.casefold())
+                   if unicodedata.category(c) != 'Mn')
+
+
+class ResponseGate:
+    """Conservative one-utterance authorization, separate from model instructions."""
+    def __init__(self, names: str, local: bool = False, decision_timeout: float = 5.0,
+                 followup_seconds: float = 0):
+        variants = [re.escape(normalize(n.strip())) for n in names.split(',') if n.strip()]
+        self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(variants) + r')(?!\w)')
+        self.local = local
+        self.decision_timeout = decision_timeout
+        self.claimed = False
+        self.turn_committed = False
+        self.named_this_turn = False
+        self.silenced = False
+        self.stop_serial = 0
+        self.followup_seconds = followup_seconds
+        self.active_until = 0.0
+        self.owner_id: str | None = None
+        self.reported_speaker_id: str | None = None
+        self.speaker_observed = 0.0
+        self.stop_pattern = re.compile(
+            r'(?:خلاص|اسكت|تسكت|كفايه|كفاية|وقف الكلام|بلاش تكمل|متكملش|ما تكملش|متتكلمش|ما تتكلمش|'
+            r'خليك سامع|اسمع بس|شكرا كده|بس كده|تمام كده|stop talking|stop speaking|be quiet|'
+            r'that[’\x27]s enough|that is enough|enough now)')
+        self.epoch = 0
+        self.authorized = local
+        self.available = local
+        self.deadline = 0.0
+        self.decided = asyncio.Event()
+
+    def reset(self) -> None:
+        self.epoch += 1
+        if self.local:
+            self.silenced = False
+        self.authorized = (self.local and not self.silenced) or self.followup_allowed()
+        self.available = self.authorized
+        self.deadline = self.active_until if self.authorized else 0.0
+        self.decided.clear()
+        self.claimed = False
+        self.turn_committed = False
+        self.named_this_turn = False
+
+    def has_wake_name(self, text: str) -> bool:
+        return bool(self.pattern.search(normalize(text)))
+
+    def set_reported_speaker(self, participant_id: str) -> None:
+        self.reported_speaker_id = participant_id
+        self.speaker_observed = time.monotonic()
+
+    def followup_allowed(self) -> bool:
+        if self.silenced or self.followup_seconds <= 0 or time.monotonic() >= self.active_until:
+            return False
+        if self.owner_id is None:
+            return self.reported_speaker_id != '__multiple__'
+        # Recall speech-off leaves the last verified identity unchanged. Metadata
+        # age alone must not shorten the explicitly bounded conversation window.
+        # A different/multiple reported speaker still needs a fresh wake name.
+        return self.reported_speaker_id == self.owner_id
+
+    def transcript(self, text: str, *, final: bool = True) -> bool:
+        named = self.has_wake_name(text)
+        if self.silenced and named:
+            self.silenced = False
+            self.claimed = False
+        if named:
+            self.named_this_turn = True
+            self.owner_id = self.reported_speaker_id if time.monotonic() - self.speaker_observed < 15 else None
+            if self.owner_id == '__multiple__':
+                self.owner_id = None
+            self.active_until = time.monotonic() + self.followup_seconds
+        followup = self.followup_allowed()
+        addressed = ((self.local and not self.silenced) or named or followup or
+                     (self.turn_committed and self.authorized and not self.silenced))
+        # Partial input is cumulative. Absence of a name is not a final rejection.
+        if not addressed and not final:
+            if not self.local and not self.named_this_turn:
+                self.authorized = self.available = False
+            return self.authorized
+        self.authorized = addressed
+        self.available = self.authorized and not self.claimed
+        self.deadline = time.monotonic() + 45
+        if addressed and (named or followup):
+            self.active_until = time.monotonic() + self.followup_seconds
+        self.decided.set()
+        return self.authorized
+
+    def tools_allowed(self) -> bool:
+        allowed = not self.silenced and (self.local or (self.authorized and time.monotonic() < self.deadline))
+        if allowed and not self.local and not self.named_this_turn and not self.turn_committed:
+            return self.followup_allowed()
+        return allowed
+
+    def commit_turn(self) -> bool:
+        if not self.tools_allowed():
+            return False
+        self.turn_committed = True
+        return True
+
+    def rearm_tool_reply(self, epoch: int) -> bool:
+        if epoch != self.epoch or self.silenced or not self.authorized:
+            return False
+        self.turn_committed = True
+        self.available = True
+        self.claimed = False
+        self.deadline = time.monotonic() + 45
+        self.decided.set()
+        return True
+
+    def authorize_background_reply(self) -> bool:
+        if self.silenced:
+            return False
+        self.authorized = self.available = self.turn_committed = True
+        self.claimed = False
+        self.deadline = time.monotonic() + 45
+        self.decided.set()
+        return True
+
+    def is_stop_request(self, text: str, *, speaking: bool = False, final: bool = True) -> bool:
+        text = normalize(text).strip()
+        if not text or len(text.split()) > 14:
+            return False
+        named = bool(self.pattern.search(text))
+        if not (self.local or named or self.tools_allowed() or self.followup_allowed()):
+            return False
+        # Match a direct command, not an occurrence inside a request, quotation,
+        # negation or a polite thank-you. Speaking state is never stop intent.
+        stripped = self.pattern.sub('', text)
+        stripped = re.sub(r'[،,.!?؟]+', ' ', stripped)
+        stripped = ' '.join(stripped.split())
+        prefix = r'(?:(?:يا|يا عم|ممكن|لو سمحت|من فضلك|please|can you|could you)\s+)*'
+        suffix = r'(?:\s+(?:بقي|بقى|دلوقتي|دلوقتى|شويه|شوية|لو سمحت|من فضلك|شكرا|please|now|for now))*'
+        command = rf'{prefix}{self.stop_pattern.pattern}(?:\s+(?:و\s*)?{self.stop_pattern.pattern})*{suffix}'
+        if not re.fullmatch(command, stripped):
+            return False
+        # "خلاص ..." can continue as "خلاص ابحثلي عن ..." in a cumulative
+        # transcript. Only unambiguous stop imperatives may interrupt on a partial.
+        strong = r'(?<!\w)(?:اسكت|تسكت|وقف الكلام|بلاش تكمل|متكملش|ما تكملش|متتكلمش|ما تتكلمش|خليك سامع|اسمع بس|stop talking|stop speaking|be quiet)(?!\w)'
+        return final or bool(re.search(strong, stripped))
+
+    def silence(self) -> None:
+        self.epoch += 1
+        self.silenced = True
+        self.stop_serial += 1
+        self.turn_committed = False
+        self.named_this_turn = False
+        self.active_until = 0
+        self.owner_id = None
+        self.authorized = self.available = False
+        self.claimed = True
+        self.deadline = 0
+        self.decided.set()
+
+    async def claim(self) -> tuple[bool, int]:
+        if self.local and not self.silenced:
+            return True, self.epoch
+        epoch = self.epoch
+        try:
+            await asyncio.wait_for(self.decided.wait(), timeout=self.decision_timeout)
+        except TimeoutError:
+            return False, epoch
+        allowed = epoch == self.epoch and self.available and self.tools_allowed()
+        if allowed:
+            self.available = False
+            self.claimed = True
+            self.turn_committed = True
+        return allowed, epoch

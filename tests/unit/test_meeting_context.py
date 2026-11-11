@@ -255,3 +255,16 @@ async def test_recall_updates_wait_through_thinking_without_losing_annotations(s
         await link.apply(data)
         assert agent.updates == 1 and link.cursor == 1
         assert 'Earlier question' in agent.chat_ctx.items[-1].text_content
+
+
+def test_console_reports_screen_arrival_and_loss_without_every_frame_spam():
+    output = []
+    console = ConversationConsole(output.append)
+    data = {'participants': [], 'active_speakers': [], 'messages': [], 'cursor': 0,
+            'visual_context': {'connected': True, 'vision_enabled': True, 'screens': [
+                {'presenter': 'Ahmed', 'fresh': True, 'width': 1280, 'height': 720}]}}
+    console.display(data)
+    console.display(data)
+    assert output.count('[Screen] Receiving: Ahmed (1280x720)') == 1
+    console.display({**data, 'visual_context': {'connected': False, 'screens': []}})
+    assert '[Screen] No fresh shared-screen frames; waiting for video.' in output

@@ -30,4 +30,7 @@ def google_http_options() -> types.HttpOptions:
     context = tls_context()
     return types.HttpOptions(timeout=int(APIConnectOptions().timeout * 1000),
         client_args={'verify': context}, async_client_args={'verify': context, 'ssl': context,
-            'ping_interval': 10, 'ping_timeout': 10, 'close_timeout': 3})
+            # Keep sending keepalives, but don't locally kill an idle Live socket
+            # merely because its peer delays pongs. Real close/send/receive errors
+            # still go through SDK recovery; this is not an audio/VAD timeout.
+            'ping_interval': 10, 'ping_timeout': None, 'close_timeout': 3})

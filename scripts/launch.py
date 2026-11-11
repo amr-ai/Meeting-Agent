@@ -55,6 +55,40 @@ def stop(children: list[subprocess.Popen]) -> None:
                 child.wait()
 
 
+def supervise(children, commands, flags):
+    """Recover a failed service without terminating its healthy peer."""
+    roles = ('API', 'voice worker')
+    failures = [0] * len(children)
+    retry_at = [0.] * len(children)
+    started_at = [time.monotonic()] * len(children)
+    while True:
+        for index, child in enumerate(children):
+            code = child.poll()
+            if code is None:
+                if time.monotonic() - started_at[index] >= 60:
+                    failures[index] = 0
+                continue
+            if not retry_at[index]:
+                failures[index] += 1
+                delay = min(30, 2 ** min(failures[index] - 1, 5))
+                print(f'{roles[index]} exited (PID {child.pid}, code {code}); '
+                      f'restarting in {delay}s. Other service retained.', flush=True)
+                retry_at[index] = time.monotonic() + delay
+            if time.monotonic() < retry_at[index]:
+                continue
+            try:
+                replacement = subprocess.Popen(commands[index], creationflags=flags)
+            except OSError as exc:
+                print(f'{roles[index]} restart failed ({type(exc).__name__}); retrying in 30s.', flush=True)
+                retry_at[index] = time.monotonic() + 30
+                continue
+            children[index] = replacement
+            started_at[index] = time.monotonic()
+            retry_at[index] = 0.
+            print(f'{roles[index]} restarted (PID {replacement.pid}).', flush=True)
+        time.sleep(1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='Set up and run the meeting voice agent')
     parser.add_argument('--check', action='store_true', help='Check configuration without installing or starting')
@@ -116,17 +150,23 @@ def main() -> int:
         return result.returncode
     children = []
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+    commands = [
+        [str(executable), '-m', 'uvicorn', 'app.main:create_app',
+         '--factory', '--host', '127.0.0.1', '--port', '8000', '--no-access-log'],
+        [str(executable), '-m', 'app.agent.worker', 'start'],
+    ]
     try:
         print('Starting API and worker. Press Ctrl+C here to stop both.', flush=True)
-        children.append(subprocess.Popen([str(executable), '-m', 'uvicorn', 'app.main:create_app',
-            '--factory', '--host', '127.0.0.1', '--port', '8000', '--no-access-log'], creationflags=flags))
-        children.append(subprocess.Popen([str(executable), '-m', 'app.agent.worker', 'start'], creationflags=flags))
+        for command in commands:
+            children.append(subprocess.Popen(command, creationflags=flags))
         deadline = time.monotonic() + 90
         # A direct loopback request must not be routed through an environment HTTP proxy.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while time.monotonic() < deadline:
             if any(child.poll() is not None for child in children):
-                print('A service exited during startup. Check its message above.')
+                for role, child in zip(('API', 'voice worker'), children):
+                    if child.poll() is not None:
+                        print(f'{role} exited during startup (PID {child.pid}, code {child.poll()}).', flush=True)
                 return 1
             try:
                 with opener.open('http://127.0.0.1:8000/health', timeout=1) as response:
@@ -141,10 +181,7 @@ def main() -> int:
             webbrowser.open('http://localhost:8000')
             print('Click Start conversation on the voice page and allow microphone access.', flush=True)
         print('For meetings, configure Recall and public HTTPS as described in README.md.', flush=True)
-        while all(child.poll() is None for child in children):
-            time.sleep(1)
-        print('A service stopped. Shutting down the other service.')
-        return 1
+        supervise(children, commands, flags)
     except KeyboardInterrupt:
         print('\nStopping services...')
         return 0

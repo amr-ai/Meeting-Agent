@@ -231,6 +231,9 @@ class ChatService:
             await self.store.execute('UPDATE chat_voice_jobs SET status=?,result=?,error=? WHERE id=?',
                                      (status, json.dumps(result), error, jid))
             if status != 'waiting':
+                elapsed = (time.time() - job['created']) * 1000
+                if job['request_key'].startswith('screen-research:') and elapsed >= 0:
+                    await self.repo.metric(sid, jid, 'visual_research_created_to_terminal_wall', elapsed)
                 label = 'accepted by Recall' if status == 'done' else (error or status)
                 await self.store.add_conversation(sid, 'research-result-' + jid, 'control',
                     'Research-to-chat: ' + label + '.', source='chat-workflow')

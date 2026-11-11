@@ -1,6 +1,8 @@
 """Distinguish Gemini generation notifications from actual transcribed user turns."""
 import time
 
+from app.agent.gating import normalize
+
 
 class VoiceTurns:
     def __init__(self, agent):
@@ -13,6 +15,23 @@ class VoiceTurns:
         self.last_input_at = 0.0
         self.last_input_epoch = -1
         self.last_input_final = False
+        self.pending_semantic_stop = None
+
+    @staticmethod
+    def stop_text(text):
+        return ' '.join(normalize(text).strip(' ,.!?،؟').split())
+
+    def consume_semantic_stop(self, event):
+        if not getattr(event, 'is_final', False) or self.pending_semantic_stop is None:
+            return False
+        candidate = self.pending_semantic_stop
+        self.pending_semantic_stop = None
+        # A late final may add "don't stop" or continue a partial command. Only
+        # apply the model's decision to the same completed utterance it evaluated.
+        return (candidate == (self.input_id, self.agent.gate.epoch, self.stop_text(event.transcript))
+                and self.last_input_epoch == self.agent.gate.epoch
+                and time.monotonic() - self.last_input_at <= 45
+                and self.agent.gate.tools_allowed())
 
     def provider_started(self):
         if self.agent.gate.silenced:

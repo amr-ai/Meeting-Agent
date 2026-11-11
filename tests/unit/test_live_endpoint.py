@@ -24,3 +24,17 @@ def test_local_instructions_match_confirmed_working_baseline(settings):
     local = build_instructions(settings, 'local')
     assert 'Respond naturally to each question' in local
     assert 'silent meeting metadata updates' not in local
+
+
+async def test_disabled_screen_is_reported_honestly_without_visual_tools(settings):
+    import httpx
+
+    from app.agent.gating import ResponseGate
+    from app.agent.worker import MeetingAgent
+    from app.observability.telemetry import Telemetry
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(500))) as http:
+        agent = MeetingAgent(settings, ResponseGate('Khaled'), Telemetry('meeting', settings.latency_path),
+                             http, 'meeting', 'meeting')
+        assert agent.screen_tools is None
+        assert 'Screen understanding is not enabled for this call' in agent.instructions
+        assert 'do not claim the image is blurry' in agent.instructions

@@ -38,7 +38,7 @@ class LiveKitService:
                 .with_identity(f'input-{sid}').with_name('Meeting audio input')
                 .with_ttl(timedelta(minutes=10))
                 .with_grants(api.VideoGrants(room_join=True, room=room_name(sid),
-                    can_publish=True, can_subscribe=True, can_publish_data=False,
+                    can_publish=True, can_subscribe=True, can_publish_data=True,
                     can_update_own_metadata=False, can_publish_sources=['microphone']))
                 .to_jwt())
 

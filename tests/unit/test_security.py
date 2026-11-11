@@ -56,7 +56,7 @@ async def test_livekit_token_least_privilege(settings):
         assert data['sub'] == 'input-' + sid
         assert data['video']['room'] == 'meeting-' + sid
         assert data['video']['canPublishSources'] == ['microphone']
-        assert data['video']['canPublishData'] is False
+        assert data['video']['canPublishData'] is True  # Scoped input-health diagnostics.
         assert data['exp'] - data['nbf'] <= 600
     finally:
         await service.close()

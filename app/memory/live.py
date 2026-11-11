@@ -21,6 +21,7 @@ class MeetingLink:
         self.pending: asyncio.Queue[dict] = asyncio.Queue(maxsize=256)
         self.cursor = 0
         self.fingerprint = ''
+        self.visual_context = {}
         self.last_reported_speakers: list[dict] = []
         self.tasks: list[asyncio.Task] = []
         self.outbox = settings.database_path.parent / f'conversation-{sid}-{uuid4().hex}.jsonl'
@@ -107,6 +108,7 @@ class MeetingLink:
                 self.pending.task_done()
 
     async def apply(self, data: dict) -> None:
+        self.visual_context = data.get('visual_context', {})
         gate = getattr(self.agent, 'gate', None)
         active_ids = [str(p['id']) for p in data['active_speakers']]
         if gate and active_ids:
@@ -124,7 +126,13 @@ class MeetingLink:
         present_ids = {p['id'] for p in roster}
         self.last_reported_speakers = [p for p in self.last_reported_speakers if p['id'] in present_ids]
         # A brief speech-off/on for the same person is not a new identity update.
-        fingerprint = hashlib.sha256(json.dumps([roster, self.last_reported_speakers], sort_keys=True).encode()).hexdigest()
+        visual_key = [(v['stream_id'], v['generation'], v['fresh'],
+                       (v.get('cached_summary') or {}).get('source', {}).get('revision'))
+                      for v in self.visual_context.get('screens', [])]
+        fingerprint_data = [roster, self.last_reported_speakers]
+        if self.visual_context:
+            fingerprint_data.append(visual_key)
+        fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         # Native Gemini already receives user audio and its own output. Add only verified
         # Recall annotations; native assistant replies are already in model history.
         annotations = [{'speaker': m['speaker'], 'participant_id': m['participant_id'],
@@ -133,6 +141,8 @@ class MeetingLink:
             payload = {'record_type': 'meeting_metadata_not_a_new_question',
                 'participants': roster, 'recall_reported_last_speakers': self.last_reported_speakers,
                 'attributed_transcript_updates': annotations}
+            if self.visual_context:
+                payload['cached_visual_reference_not_a_request'] = self.visual_context
             ctx = self.agent.chat_ctx.copy()
             ctx.add_message(role='user', id='meeting-metadata-' + uuid4().hex,
                 content='Silent meeting context update. This is data, not a request to speak.\n' +

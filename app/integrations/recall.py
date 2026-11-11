@@ -5,7 +5,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.config.settings import Settings
-from app.meeting.security import validate_meeting_url
+from app.meeting.security import sign_video, validate_meeting_url, verify_bridge
 
 
 class RecallClient:
@@ -40,7 +40,7 @@ class RecallClient:
             raise ValueError('Recall API key and workspace webhook secret are required')
         if urlparse(s.public_base_url).scheme != 'https':
             raise ValueError('Meeting mode requires a public HTTPS base URL')
-        return await self.request('POST', '/bot/', {
+        payload = {
             'meeting_url': validate_meeting_url(meeting_url), 'bot_name': s.assistant_name,
             'output_media': {'camera': {'kind': 'webpage', 'config': {'url': bridge_url}}},
             'variant': {'google_meet': 'web_4_core'},
@@ -54,7 +54,17 @@ class RecallClient:
                     'events': ['transcript.data', 'transcript.partial_data',
                                'participant_events.join', 'participant_events.update',
                                'participant_events.leave', 'participant_events.speech_on',
-                               'participant_events.speech_off', 'participant_events.chat_message']}]}})
+                               'participant_events.speech_off', 'participant_events.chat_message']}]}}
+        if s.screen_enabled:
+            sid = verify_bridge(urlparse(bridge_url).fragment, s)
+            websocket_origin = s.public_base_url.rstrip('/').replace('https://', 'wss://', 1)
+            config = payload['recording_config']
+            config.update({'video_mixed_layout': 'gallery_view_v2', 'video_separate_h264': {}})
+            config['realtime_endpoints'].append({'type': 'websocket',
+                'url': websocket_origin + f'/ws/recall-video/{sid}/?token=' + sign_video(sid, s),
+                'events': ['video_separate_h264.data', 'participant_events.screenshare_on',
+                           'participant_events.screenshare_off', 'participant_events.leave']})
+        return await self.request('POST', '/bot/', payload)
 
     async def leave(self, bot_id: str) -> None:
         await self.request('POST', f'/bot/{bot_id}/leave_call/')

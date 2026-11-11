@@ -3,8 +3,8 @@ import {AudioLatencyProbe} from './latency.js';
 
 // Only browser media and transport responsibilities live here.
 export class AudioConnection {
-  constructor(token, status, {measureLatency = false, onTrack = null} = {}) {
-    this.measureLatency = measureLatency; this.onTrack = onTrack;
+  constructor(token, status, {measureLatency = false, onTrack = null, onSessionToken = null} = {}) {
+    this.measureLatency = measureLatency; this.onTrack = onTrack; this.onSessionToken = onSessionToken;
     this.token = token; this.status = status; this.closed = false;
     this.room = new Room(); this.audio = document.querySelector('#audio');
     this.attached = null; this.retry = 0; this.timer = null;
@@ -12,14 +12,45 @@ export class AudioConnection {
   async credentials() {
     const response = await fetch('/api/bridge/session', {method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({token:this.token})});
-    if (!response.ok) throw new Error(`Session authorization failed (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(`Session authorization failed (${response.status})`);
+      error.terminal = [401,403,404,410].includes(response.status); throw error;
+    }
     const data = await response.json(); this.token = data.bridge_token;
     this.agentIdentity = data.agent_identity; this.sessionId = data.session_id;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.credentials().catch(() => {
-      this.status('Session renewal failed'); this.close();
-    }), data.renew_after_seconds * 1000);
+    try { this.onSessionToken?.(this.token); } catch { /* Storage may be unavailable. */ }
+    this.scheduleRenewal(data.renew_after_seconds * 1000);
     return data;
+  }
+  scheduleRenewal(delay) {
+    clearTimeout(this.timer);
+    if (this.closed) return;
+    this.timer = setTimeout(() => this.credentials().catch(error => {
+      if (error.terminal) { this.status('Session authorization ended'); this.close(); }
+      else { this.status('Session renewal delayed; voice connection retained'); this.scheduleRenewal(5000); }
+    }), delay);
+  }
+  reportInputHealth(stage) {
+    if (this.closed) return;
+    const track = this.stream?.getAudioTracks()[0];
+    const payload = new TextEncoder().encode(JSON.stringify({stage,
+      muted:track?.muted === true, signal:this.probe?.lastInputEnergy > 0 && performance.now() - this.probe.lastInputEnergy < 5000}));
+    try { this.room.localParticipant.publishData(payload, {reliable:true, topic:'input-audio-health'}).catch(() => {}); }
+    catch { /* Diagnostics must not break capture or reconnection. */ }
+  }
+  recoverAgent(delay = 1000) {
+    clearTimeout(this.agentTimer);
+    if (this.closed) return;
+    this.agentTimer = setTimeout(async () => {
+      if (this.closed || this.room.remoteParticipants.has(this.agentIdentity)) return;
+      try {
+        // Ensure the existing room has a worker; keep its microphone connected.
+        await this.credentials();
+      } catch (error) {
+        if (error.terminal) { this.status('Session authorization ended'); await this.close(); return; }
+      }
+      this.recoverAgent(Math.min(15000, delay * 2));
+    }, delay);
   }
   reconcile() {
     for (const participant of this.room.remoteParticipants.values()) {
@@ -67,7 +98,8 @@ export class AudioConnection {
     this.room.on(RoomEvent.ParticipantDisconnected, p => {
       if (p.identity === this.agentIdentity) {
         this.attached?.detach(this.audio); this.attached = null;
-        this.status('Voice agent disconnected. Check the launcher for Gemini connection errors.');
+          this.status('Voice agent reconnecting; microphone retained');
+          this.recoverAgent();
       }
     });
     this.room.on(RoomEvent.TrackUnsubscribed, track => {
@@ -81,15 +113,25 @@ export class AudioConnection {
       clock_id:performance.timeOrigin, monotonic_ms:performance.now(),
       note:'Element playback event, not per-turn audible speech'})));
     await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
+    if (this.closed) { await this.room.disconnect(); return; }
     await this.publishInput(); this.reconcile(); this.status('Listening — waiting for agent audio');
   }
   async publishInput() {
+    if (this.publishing) return this.publishing;
+    this.publishing = this.captureInput().finally(() => { this.publishing = null; });
+    return this.publishing;
+  }
+  async captureInput() {
+    if (this.closed) return;
     if (this.inputTrack) {
       await this.room.localParticipant.unpublishTrack(this.inputTrack, true).catch(() => {});
       this.inputTrack = null;
     }
     this.stream?.getTracks().forEach(t => t.stop());
-    this.stream = await navigator.mediaDevices.getUserMedia({audio:true, video:false});
+    try { this.stream = await navigator.mediaDevices.getUserMedia({audio:true, video:false}); }
+    catch (error) { this.reportInputHealth('capture_failed'); throw error; }
+    if (this.closed) { this.stream.getTracks().forEach(t => t.stop()); return; }
+    this.reportInputHealth('captured');
     const track = this.stream.getAudioTracks()[0];
     try { this.onTrack?.('input', track); } catch { /* Optional visual only. */ }
     try { this.probe?.watch('input', track); }
@@ -100,23 +142,33 @@ export class AudioConnection {
     const publication = await this.room.localParticipant.publishTrack(track,
       {name:'meeting-input', source:Track.Source.Microphone});
     this.inputTrack = publication.track;
+    this.reportInputHealth('published');
+    clearInterval(this.healthTimer);
+    this.healthTimer = setInterval(() => this.reportInputHealth('energy'), 5000);
   }
   async recover() {
     if (this.recovering) return; this.recovering = true;
     try {
-      while (!this.closed && this.retry < 6) {
-        await new Promise(r => setTimeout(r, Math.min(1000 * 2 ** this.retry++, 15000)));
+      while (!this.closed) {
+        await new Promise(r => setTimeout(r, Math.min(1000 * 2 ** Math.min(this.retry++, 4), 15000)));
         try {
           const data = await this.credentials();
-          await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
+          if (this.closed) return;
+          if (this.room.state !== 'connected') {
+            await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
+          }
+          if (this.closed) { await this.room.disconnect(); return; }
           await this.publishInput(); this.reconcile(); this.retry = 0; return;
-        } catch { this.status('Reconnection failed; retrying'); }
+        } catch (error) {
+          if (error.terminal) { this.status('Session authorization ended'); await this.close(); return; }
+          this.status('Reconnection failed; retrying');
+        }
       }
-      if (!this.closed) { this.status('Connection lost. Restart the session.'); await this.close(); }
+
     } finally { this.recovering = false; }
   }
   async close() {
-    this.closed = true; clearTimeout(this.timer); this.attached?.detach(this.audio);
+    this.closed = true; clearTimeout(this.timer); clearTimeout(this.agentTimer); clearInterval(this.healthTimer); this.attached?.detach(this.audio);
     this.probe?.close();
     this.stream?.getTracks().forEach(t => t.stop()); await this.room.disconnect();
     this.room.removeAllListeners();

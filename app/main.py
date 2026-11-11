@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -19,10 +19,19 @@ from app.integrations.livekit import LiveKitService
 from app.integrations.recall import RecallClient
 from app.meeting.chat.service import ChatService
 from app.meeting.events import EventProcessor, parse_utterance
-from app.meeting.security import sign_bridge, validate_meeting_url, verify_bridge, verify_webhook
+from app.meeting.security import (
+    sign_bridge,
+    validate_meeting_url,
+    verify_bridge,
+    verify_video,
+    verify_webhook,
+)
 from app.memory.archive import SpeechArchive
 from app.memory.context import context
 from app.observability.telemetry import configure_logging
+from app.screen.receiver import Screens
+from app.screen.vision import Vision
+from app.screen.workflow import ScreenWorkflow
 from app.storage.chat_repository import ChatRepository
 from app.storage.sqlite import Store
 from app.workflows.chat_tools import ChatToolsWorkflow
@@ -39,6 +48,25 @@ class ChatToolRequest(BaseModel):
     until: float | None = Field(default=None, ge=0, le=1e16)
     limit: int = Field(default=10, ge=1, le=50)
     message: str = Field(default='', max_length=1500)
+    idempotency_key: str = Field(default='', max_length=180)
+
+
+class FrameReference(BaseModel):
+    model_config = {'extra': 'forbid'}
+    stream_id: str = Field(max_length=128)
+    generation: str = Field(max_length=64)
+    revision: int = Field(ge=0)
+
+
+class VisionRequest(BaseModel):
+    model_config = {'extra': 'forbid', 'allow_inf_nan': False}
+    question: str = Field(min_length=1, max_length=1000)
+    presenter: str = Field(default='', max_length=200)
+    previous: bool = False
+    compare: bool = False
+    crop: tuple[float, float, float, float] | None = None
+    expected: FrameReference | None = None
+    research_to_chat: bool = False
     idempotency_key: str = Field(default='', max_length=180)
 
 
@@ -70,7 +98,8 @@ class BridgeLatencyRequest(BridgeRequest):
     clock_origin_ms: float = Field(ge=0, le=1e16)
 
 
-def create_app(settings: Settings | None = None, livekit=None, recall=None, chat_responder=None) -> FastAPI:
+def create_app(settings: Settings | None = None, livekit=None, recall=None, chat_responder=None,
+               vision_provider=None) -> FastAPI:
     s = settings or Settings()
 
     @asynccontextmanager
@@ -78,9 +107,16 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         configure_logging()
         app.state.store = Store(s.database_path)
         await app.state.store.open()
+        app.state.screens = Screens(app.state.store, s)
+        await app.state.screens.start()
         app.state.speech_archive = SpeechArchive(app.state.store)
         await app.state.speech_archive.start()
         async with httpx.AsyncClient(follow_redirects=False) as http:
+            app.state.vision = Vision(app.state.screens, http, s, vision_provider)
+            await app.state.vision.start()
+            if s.screen_enabled:
+                app.state.store.screen_context = lambda sid: {
+                    **app.state.screens.context(sid), 'visual_tasks': app.state.vision.context(sid)}
             app.state.lk = livekit or LiveKitService(s)
             app.state.recall = recall or RecallClient(http, s)
             app.state.events = EventProcessor(app.state.store, s.event_queue_size, s.assistant_name)
@@ -97,6 +133,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await asyncio.gather(monitor, return_exceptions=True)
                 await app.state.events.close()
                 await app.state.chat.close()
+                await app.state.vision.close()
+                await app.state.screens.close()
                 await app.state.speech_archive.close()
                 await app.state.lk.close()
                 await app.state.store.close()
@@ -128,7 +166,9 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         healthy = (task is not None and not task.done() and not app.state.monitor.done()
                    and all(not task.done() for task in app.state.chat.tasks))
         return {'status': 'ok' if healthy and not failed[0]['count'] else 'degraded',
-                'protocol_version': 10,
+                'protocol_version': 12 if s.screen_enabled else 10,
+                'screen_features': {'capture': s.screen_enabled, 'vision': s.screen_enabled and s.vision_enabled,
+                                    'passive': s.screen_enabled and s.vision_enabled and s.vision_passive_enabled},
                 'dead_letter_events': failed[0]['count'], 'monitor_errors': app.state.monitor_errors}
 
     @app.get('/')
@@ -213,6 +253,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         if m['bot_id'] and m['status'] not in {'left', 'done'}:
             await app.state.recall.leave(m['bot_id'])
         await app.state.store.update(sid, 'left')
+        app.state.vision.cancel_session(sid)
+        app.state.screens.invalidate(sid)
         await app.state.lk.cleanup(sid)
         return {'status': 'left'}
 
@@ -221,6 +263,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         m = await meeting(sid)
         if m['status'] not in {'left', 'done', 'failed'}:
             raise HTTPException(409, 'Leave the meeting before deleting stored data')
+        app.state.vision.cancel_session(sid, forget=True)
+        app.state.screens.invalidate(sid)
         await app.state.store.cleanup_journals(sid)
         await app.state.store.execute('DELETE FROM meetings WHERE id=?', (sid,))
         return {'deleted': True}
@@ -240,7 +284,10 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         await meeting(sid)
         if after < 0:
             raise HTTPException(422, 'Cursor must be nonnegative')
-        return await app.state.store.live_context(sid, after)
+        data = await app.state.store.live_context(sid, after)
+        if s.screen_enabled:
+            data['visual_context'] = app.state.store.screen_context(sid)
+        return data
 
     @app.post('/api/meetings/{sid}/conversation', dependencies=[Depends(authorized)])
     async def conversation(sid: str, body: ConversationRequest):
@@ -352,6 +399,66 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             raise HTTPException(503, 'Bot is not registered yet')
         await app.state.events.ingest(eid, matches[0]['id'], payload)
         return {'accepted': True}
+
+    @app.post('/api/meetings/{sid}/vision', dependencies=[Depends(authorized)])
+    async def analyze_screen(sid: str, body: VisionRequest):
+        await meeting(sid)
+        workflow = ScreenWorkflow(app.state.screens, app.state.vision, s)
+        return await workflow.run(sid, body.model_dump(exclude_none=True))
+
+    @app.get('/api/meetings/{sid}/screens', dependencies=[Depends(authorized)])
+    async def screens(sid: str):
+        await meeting(sid)
+        return app.state.screens.context(sid)
+
+    @app.post('/api/meetings/{sid}/screen-frame', dependencies=[Depends(authorized)])
+    async def capture_screen(sid: str, body: VisionRequest):
+        await meeting(sid)
+        workflow = ScreenWorkflow(app.state.screens, app.state.vision, s)
+        return await workflow.capture(sid, body.model_dump(exclude_none=True))
+
+    @app.websocket('/ws/recall-video/{sid}/')
+    async def video_socket(websocket: WebSocket, sid: str):
+        if not s.screen_enabled:
+            await websocket.close(code=1008)
+            return
+        try:
+            verify_video(websocket.query_params.get('token', ''), sid, s)
+            bound = await app.state.store.get(sid)
+            if (not bound or bound['mode'] != 'meeting' or time.time() > bound['expires']
+                    or bound['status'] in {'left', 'done', 'failed', 'fatal'}):
+                raise ValueError('Inactive screen session')
+            connection = app.state.screens.connect(sid)
+        except (ValueError, jwt.PyJWTError):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        try:
+            while True:
+                text = await websocket.receive_text()
+                if len(text.encode('utf-8')) > s.screen_max_message_bytes:
+                    await websocket.close(code=1009)
+                    break
+                payload = json.loads(text)
+                wrapper = payload.get('data') if isinstance(payload, dict) else None
+                if not isinstance(wrapper, dict) or not isinstance(wrapper.get('data'), dict):
+                    raise ValueError('Invalid video envelope')
+                current = await app.state.store.get(sid)
+                if (not current or current['status'] in {'left', 'done', 'failed', 'fatal'}
+                        or time.time() > current['expires']):
+                    await websocket.close(code=1008)
+                    break
+                if not current['bot_id']:
+                    continue  # Provider create and early frames can race; no unbound data is used.
+                if wrapper.get('bot', {}).get('id') != current['bot_id']:
+                    raise ValueError('Screen bot does not match session')
+                app.state.screens.ingest(sid, connection, payload)
+        except WebSocketDisconnect:
+            pass
+        except (ValueError, TypeError, AttributeError):
+            await websocket.close(code=1003)
+        finally:
+            app.state.screens.disconnect(sid, connection)
 
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
     return app

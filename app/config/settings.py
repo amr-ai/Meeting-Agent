@@ -17,9 +17,10 @@ class Settings(BaseSettings):
     gemini_model: str = 'gemini-3.8-live'
     gemini_api_version: str = 'v1beta'
     gemini_silence_duration_ms: int = Field(default=300, ge=100, le=2000)
-    gemini_voice: str = 'Puck'
+    gemini_voice: str = 'Zubenelgenubi'
     input_languages: str = 'ar,en'
     meeting_followup_seconds: float = Field(default=30, ge=0, le=120)
+    meeting_followup_until_stop: bool = True
     agent_name: str = 'meeting-agent'
     assistant_name: str = 'Khaled'
     wake_names: str = 'Khaled,Khalid,خالد,يا خالد'
@@ -38,6 +39,24 @@ class Settings(BaseSettings):
     bridge_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     session_max_seconds: int = Field(default=7200, ge=600, le=14400)
     event_queue_size: int = Field(default=256, ge=1)
+    # Opt-in only: receiving screens and sending images have separate cost gates.
+    screen_enabled: bool = False
+    vision_enabled: bool = False
+    vision_passive_enabled: bool = False
+    vision_model: str = ''
+    screen_queue_size: int = Field(default=8, ge=1, le=32)
+    screen_max_streams: int = Field(default=2, ge=1, le=4)
+    screen_sample_seconds: float = Field(default=2, ge=.5, le=10)
+    screen_packet_max_age_seconds: float = Field(default=2, ge=.2, le=10)
+    screen_frame_max_age_seconds: float = Field(default=8, ge=1, le=30)
+    screen_previous_max_age_seconds: float = Field(default=120, ge=10, le=300)
+    screen_max_message_bytes: int = Field(default=4000000, ge=65536, le=8000000)
+    screen_max_image_bytes: int = Field(default=2000000, ge=65536, le=4000000)
+    screen_max_pixels: int = Field(default=4000000, ge=65536, le=8000000)
+    screen_max_edge: int = Field(default=1920, ge=320, le=2560)
+    screen_change_threshold: float = Field(default=.015, ge=.001, le=.5)
+    vision_timeout_seconds: float = Field(default=20, ge=1, le=45)
+    vision_passive_interval_seconds: float = Field(default=30, ge=10, le=300)
     chat_auto_reply: bool = True
     chat_model: str = 'gemini-3.5-flash-lite'
     chat_workers: int = Field(default=2, ge=1, le=4)
@@ -47,6 +66,11 @@ class Settings(BaseSettings):
     chat_participant_per_minute: int = Field(default=3, ge=1, le=10)
     chat_send_per_minute: int = Field(default=20, ge=1, le=60)
     chat_send_interval_seconds: float = Field(default=1, ge=0, le=10)
+
+    @field_validator('vision_model')
+    @classmethod
+    def optional_vision_model(cls, value: str) -> str:
+        return cls.text_model_name(value) if value else value
 
     @field_validator('chat_model')
     @classmethod

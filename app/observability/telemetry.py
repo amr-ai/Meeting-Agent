@@ -2,9 +2,19 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from uuid import uuid4
+
+
+class CapabilityRedaction(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        if 'token=' in message:
+            record.msg = re.sub(r'([?&]token=)[^&\s\"\x27]+', r'\1[redacted]', message)
+            record.args = ()
+        return True
 
 
 class JsonFormatter(logging.Formatter):
@@ -18,7 +28,10 @@ class JsonFormatter(logging.Formatter):
 def configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
+    handler.addFilter(CapabilityRedaction())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    for name in ('uvicorn.error', 'uvicorn.access'):
+        logging.getLogger(name).addFilter(CapabilityRedaction())
     for name in ('httpx', 'httpcore', 'google_genai', 'livekit.plugins.google'):
         logging.getLogger(name).setLevel(logging.WARNING)
 

@@ -64,8 +64,8 @@ async def test_partial_without_wake_name_cannot_publish_audio():
     assert not gate.tools_allowed()
 
 
-@pytest.mark.parametrize('phrase', ['خلاص', 'اسكت', 'كفاية', 'بلاش تكمل', 'خالد خليك سامع',
-                                   'بس كده', 'stop talking', "that's enough"])
+@pytest.mark.parametrize('phrase', ['خلاص يا خالد', 'اسكت يا خالد', 'خالد كفاية', 'بلاش تكمل يا خالد', 'خالد خليك سامع',
+                                   'خالد بس كده', 'Khaled stop talking', "Khaled that's enough"])
 def test_stop_phrases_revoke_current_output(phrase):
     gate = ResponseGate('Khaled,خالد')
     gate.transcript('Khaled help us')
@@ -158,3 +158,40 @@ async def test_local_stop_cancels_old_audio_but_next_turn_needs_no_wake():
     allowed, epoch = await gate.claim()
     assert allowed and epoch > old_epoch
     assert gate.tools_allowed()
+
+
+@pytest.mark.parametrize('quiet_seconds', [65, 600, 3600])
+async def test_persistent_conversation_survives_silence_until_explicit_stop(monkeypatch, quiet_seconds):
+    clock = [100.0]
+    monkeypatch.setattr('app.agent.gating.time.monotonic', lambda: clock[0])
+    gate = ResponseGate('Khaled,خالد', followup_seconds=30, followup_until_stop=True)
+    gate.set_reported_speaker('amr')
+    assert not gate.transcript('Unaddressed discussion before wake')
+    gate.transcript('يا خالد')
+    assert (await gate.claim())[0]
+    clock[0] += quiet_seconds
+    gate.reset()
+    assert not gate.silenced and gate.conversation_active
+    assert gate.transcript('نكمل موضوع الشاشة؟')
+    assert gate.tools_allowed() and (await gate.claim())[0]
+    gate.silence()
+    clock[0] += quiet_seconds
+    gate.reset()
+    assert not gate.transcript('نكمل؟')
+    assert not gate.tools_allowed() and not gate.conversation_active
+    assert gate.transcript('يا خالد نكمل')
+    assert (await gate.claim())[0]
+
+
+async def test_persistent_followup_does_not_authorize_a_different_reported_speaker():
+    gate = ResponseGate('Khaled', followup_until_stop=True)
+    gate.set_reported_speaker('amr')
+    gate.transcript('Khaled')
+    await gate.claim()
+    gate.set_reported_speaker('other')
+    gate.reset()
+    assert not gate.transcript('Unrelated discussion')
+    gate.set_reported_speaker('amr')
+    gate.reset()
+    assert gate.transcript('Continue where we left off')
+    assert (await gate.claim())[0]

@@ -51,3 +51,18 @@ def verify_webhook(body: bytes, headers: dict[str, str], settings: Settings) -> 
     if not any(hmac.compare_digest(s, 'v1,' + expected) for s in signatures.split()):
         raise ValueError('Invalid webhook signature')
     return mid
+
+
+def sign_video(sid: str, settings: Settings) -> str:
+    now = int(time.time())
+    return jwt.encode({'sub': str(UUID(sid)), 'iat': now, 'exp': now + settings.session_max_seconds,
+                       'iss': 'meeting-agent', 'aud': 'recall-video'},
+                      settings.bridge_signing_secret.get_secret_value(), algorithm='HS256')
+
+
+def verify_video(token: str, sid: str, settings: Settings) -> None:
+    data = jwt.decode(token, settings.bridge_signing_secret.get_secret_value(), algorithms=['HS256'],
+                      issuer='meeting-agent', audience='recall-video',
+                      options={'require': ['sub', 'iat', 'exp', 'iss', 'aud']})
+    if data['sub'] != str(UUID(sid)):
+        raise ValueError('Screen capability belongs to another session')

@@ -12,7 +12,7 @@ def normalize(text: str) -> str:
 class ResponseGate:
     """Conservative one-utterance authorization, separate from model instructions."""
     def __init__(self, names: str, local: bool = False, decision_timeout: float = 5.0,
-                 followup_seconds: float = 0):
+                 followup_seconds: float = 0, followup_until_stop: bool = False):
         variants = [re.escape(normalize(n.strip())) for n in names.split(',') if n.strip()]
         self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(variants) + r')(?!\w)')
         self.local = local
@@ -23,6 +23,8 @@ class ResponseGate:
         self.silenced = False
         self.stop_serial = 0
         self.followup_seconds = followup_seconds
+        self.followup_until_stop = followup_until_stop
+        self.conversation_active = False
         self.active_until = 0.0
         self.owner_id: str | None = None
         self.reported_speaker_id: str | None = None
@@ -43,7 +45,8 @@ class ResponseGate:
             self.silenced = False
         self.authorized = (self.local and not self.silenced) or self.followup_allowed()
         self.available = self.authorized
-        self.deadline = self.active_until if self.authorized else 0.0
+        self.deadline = ((time.monotonic() + 45 if self.followup_until_stop else self.active_until)
+                         if self.authorized else 0.0)
         self.decided.clear()
         self.claimed = False
         self.turn_committed = False
@@ -57,12 +60,17 @@ class ResponseGate:
         self.speaker_observed = time.monotonic()
 
     def followup_allowed(self) -> bool:
-        if self.silenced or self.followup_seconds <= 0 or time.monotonic() >= self.active_until:
+        if self.silenced:
+            return False
+        if self.followup_until_stop:
+            if not self.conversation_active:
+                return False
+        elif self.followup_seconds <= 0 or time.monotonic() >= self.active_until:
             return False
         if self.owner_id is None:
             return self.reported_speaker_id != '__multiple__'
         # Recall speech-off leaves the last verified identity unchanged. Metadata
-        # age alone must not shorten the explicitly bounded conversation window.
+        # age alone must not close the activated conversation.
         # A different/multiple reported speaker still needs a fresh wake name.
         return self.reported_speaker_id == self.owner_id
 
@@ -72,6 +80,7 @@ class ResponseGate:
             self.silenced = False
             self.claimed = False
         if named:
+            self.conversation_active = True
             self.named_this_turn = True
             self.owner_id = self.reported_speaker_id if time.monotonic() - self.speaker_observed < 15 else None
             if self.owner_id == '__multiple__':
@@ -128,6 +137,22 @@ class ResponseGate:
         text = normalize(text).strip()
         if not text or len(text.split()) > 14:
             return False
+        if not self.local:
+            # A meeting stop must be a COMPLETE direct command containing the
+            # assistant's name. A cumulative partial may continue with "كمل شرحك".
+            if not final or any(char in text for char in '\"“”«»'):
+                return False
+            names = self.pattern.pattern.removeprefix(r'(?<!\w)(?:').removesuffix(r')(?!\w)')
+            name = r'(?:' + names + r')'
+            polite = r'(?:(?:لو سمحت|من فضلك|ممكن|please|can you|could you)\s+)*'
+            vocative = r'(?:يا\s*(?:عم\s+)?)?'
+            stop = self.stop_pattern.pattern
+            ending = r'(?:\s+(?:بقى|بقي|دلوقتي|دلوقتى|لو سمحت|من فضلك|please|now|for now))*'
+            command = rf'(?:{stop})(?:\s+(?:و\s*)?{stop})*'
+            text = ' '.join(re.sub(r'[،,.!?؟]+', ' ', text).split())
+            before = rf'{polite}{vocative}{name}\s+{polite}{command}{ending}'
+            after = rf'{polite}{command}\s+{polite}{vocative}{name}{ending}'
+            return bool(re.fullmatch(rf'(?:{before}|{after})', text))
         named = bool(self.pattern.search(text))
         if not (self.local or named or self.tools_allowed() or self.followup_allowed()):
             return False
@@ -149,6 +174,7 @@ class ResponseGate:
     def silence(self) -> None:
         self.epoch += 1
         self.silenced = True
+        self.conversation_active = False
         self.stop_serial += 1
         self.turn_committed = False
         self.named_this_turn = False

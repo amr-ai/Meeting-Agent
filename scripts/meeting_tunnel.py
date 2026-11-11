@@ -76,6 +76,7 @@ def main() -> int:
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     owned = []
     session_id = None
+    cleanup = False
     exit_code = 0
     with ExitStack() as stack:
         client = stack.enter_context(httpx.Client(timeout=45, follow_redirects=False))
@@ -89,7 +90,8 @@ def main() -> int:
                     cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
                 owned.append(process)
                 wait_ready(client, settings.api_base_url, process, 180)
-            if client.get(settings.api_base_url.rstrip('/') + '/health').json().get('protocol_version', 0) < 10:
+            runtime_health = client.get(settings.api_base_url.rstrip('/') + '/health').json()
+            if runtime_health.get('protocol_version', 0) < (12 if settings.screen_enabled else 10):
                 raise RuntimeError('An older API is still running. Close the old Run-Agent.cmd window, then restart Join-Meeting.cmd.')
             if not healthy(client, settings.public_base_url):
                 print('Starting public audio tunnel...', flush=True)
@@ -99,6 +101,14 @@ def main() -> int:
                     cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
                 owned.append(process)
                 wait_ready(client, settings.public_base_url, process, 45)
+            runtime_screen = runtime_health.get('screen_features')
+            if runtime_screen is not None:
+                screen_message = ('available on request; voice input runs independently' if runtime_screen.get('capture') and runtime_screen.get('vision') else
+                                  'capture enabled, vision disabled' if runtime_screen.get('capture') else
+                                  'disabled; the agent will not receive shared-screen images')
+                print('[Screen] ' + screen_message, flush=True)
+            else:
+                print('[Screen] Runtime capability status unavailable; restart services to load screen diagnostics.', flush=True)
             print('Sending the assistant to Google Meet. Admit it if Meet asks...', flush=True)
             response = client.post(settings.api_base_url.rstrip('/') + '/api/meetings', headers=auth,
                 json={'meeting_url': meeting_url, 'consent_confirmed': True})
@@ -111,24 +121,46 @@ def main() -> int:
             last_status = None
             console = ConversationConsole(lambda text: print(text, flush=True))
             conversation_api_available = True
+            failures = 0
             while True:
-                response = client.get(settings.api_base_url.rstrip('/') + f'/api/meetings/{session_id}', headers=auth)
-                response.raise_for_status()
-                status = response.json()['status']
+                try:
+                    response = client.get(settings.api_base_url.rstrip('/') + f'/api/meetings/{session_id}', headers=auth)
+                    response.raise_for_status()
+                    status = response.json()['status']
+                    if status in {'done', 'left', 'failed'}:
+                        print('Meeting status: ' + status, flush=True)
+                        cleanup = True
+                        break
+                    feed = client.get(settings.api_base_url.rstrip('/') + f'/api/meetings/{session_id}/live-context',
+                                      headers=auth, params={'after': console.cursor})
+                    feed.raise_for_status()
+                    payload = feed.json()
+                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                    failures += 1
+                    if failures == 1:
+                        print(f'Meeting monitoring interrupted ({type(exc).__name__}); retrying. '
+                              'The meeting has not been left. Press Ctrl+C to leave.', flush=True)
+                    time.sleep(min(10, .5 * 2 ** min(failures, 5)))
+                    continue
+                if failures:
+                    print('Meeting monitoring reconnected.', flush=True)
+                    failures = 0
                 if status != last_status:
                     print('Meeting status: ' + status, flush=True)
                     last_status = status
-                feed = client.get(settings.api_base_url.rstrip('/') + f'/api/meetings/{session_id}/live-context',
-                                  headers=auth, params={'after': console.cursor})
-                if feed.status_code == 200 and 'messages' in feed.json():
-                    console.display(feed.json())
+                if 'messages' in payload:
+                    try:
+                        console.display(payload)
+                    except (KeyError, TypeError, ValueError):
+                        if conversation_api_available:
+                            print('Conversation display received incomplete data; meeting retained.', flush=True)
+                            conversation_api_available = False
                 elif conversation_api_available:
                     print('Live conversation display unavailable. Restart the API to load the updated endpoints.', flush=True)
                     conversation_api_available = False
-                if status in {'done', 'left', 'failed'}:
-                    break
                 time.sleep(.5)
         except KeyboardInterrupt:
+            cleanup = True
             print('\nLeaving the meeting...', flush=True)
         except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -139,7 +171,7 @@ def main() -> int:
                 print('For an ambiguous join timeout, inspect Recall before retrying to avoid duplicate bots.')
             exit_code = 1
         finally:
-            if session_id:
+            if session_id and cleanup:
                 try:
                     response = client.post(settings.api_base_url.rstrip('/') + f'/api/meetings/{session_id}/leave',
                                            headers=auth)
@@ -147,8 +179,11 @@ def main() -> int:
                 except httpx.HTTPError:
                     print('Leave could not be confirmed. Check Recall or the leave CLI for session ' + session_id)
                     exit_code = 1
-            for process in reversed(owned):
-                stop_owned(process)
+            if cleanup or session_id is None:
+                for process in reversed(owned):
+                    stop_owned(process)
+            else:
+                print('Services retained for the active meeting. Use the leave CLI or Recall to leave session ' + session_id)
     return exit_code
 
 

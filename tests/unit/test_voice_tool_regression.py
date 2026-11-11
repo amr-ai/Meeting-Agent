@@ -3,7 +3,6 @@ import time
 from types import SimpleNamespace
 
 import httpx
-import pytest
 
 from app.agent.chat_tools import VoiceChatTools
 from app.agent.gating import ResponseGate
@@ -102,18 +101,6 @@ async def test_empty_provider_generation_cannot_consume_the_pending_tool_reply()
     assert len([f async for f in MeetingAgent.realtime_audio_output_node(agent, answer(), None)]) == 1
 
 
-@pytest.mark.parametrize('text', [
-    'يا خالد عايزك تبحثلي عن ورقة بحثية وتكتبلي اسمها في الشات',
-    'Khaled, search for a RAG paper and post its title in chat',
-    'خالد ممكن تدور على آخر ورقة وابعتهالي في الشات',
-])
-def test_compound_research_send_voice_request_is_authorized(text):
-    agent, _ = agent_state()
-    tools = VoiceChatTools(agent)
-    tools.observe(SimpleNamespace(transcript=text))
-    assert tools.research_to_chat_requested()
-
-
 async def test_rejected_send_can_be_explained_aloud_instead_of_muting_the_error(settings):
     agent, _ = agent_state()
     agent.gate.transcript('Khaled read chat')
@@ -168,46 +155,3 @@ async def test_background_research_searches_composes_and_posts_through_existing_
         job = (await db.rows('SELECT * FROM chat_voice_jobs'))[0]
         await service.process_research(job)
         assert len(provider.sent) == 1
-
-
-async def test_final_spoken_request_dispatches_even_if_live_model_only_acknowledges(settings):
-    captured = []
-    received = asyncio.Event()
-
-    async def handler(request):
-        import json
-        captured.append(json.loads(request.content))
-        received.set()
-        return httpx.Response(200, json={'job_id': 'job-1', 'status': 'pending', 'accepted': False})
-
-    agent, _ = agent_state()
-    agent.settings, agent.sid = settings, 'bound-session'
-    agent.telemetry.turn = 'test-turn'
-    agent.meeting_link = None
-    agent.gate.transcript('Khaled help')
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        agent.http = http
-        tools = VoiceChatTools(agent)
-        event = SimpleNamespace(item_id='actual-input', is_final=True,
-            transcript='يا خالد ابحث عن RAG واكتب تعريفه في الشات')
-        tools.observe(event)
-        tools.observe(event)
-        await asyncio.wait_for(received.wait(), timeout=2)
-        await asyncio.gather(*tools.dispatches)
-        assert len(captured) == 1
-        assert captured[0]['operation'] == 'research_and_send_meeting_chat'
-        assert captured[0]['query'] == 'rag'
-        assert not agent.turns.awaiting_tool_reply
-        # A model tool call after its spoken acknowledgment resolves to the same
-        # operation/key, rather than sending an unresearched duplicate answer.
-        await tools.call('send_meeting_chat', {'message': 'A guessed answer'})
-        assert captured[1]['idempotency_key'] == captured[0]['idempotency_key']
-        assert captured[1]['query'] == captured[0]['query']
-
-
-def test_latest_paper_without_a_topic_is_not_silently_dispatched():
-    agent, _ = agent_state()
-    tools = VoiceChatTools(agent)
-    tools.observe(SimpleNamespace(transcript='يا خالد ابحث عن آخر ورقة بحثية واكتب اسمها في الشات'))
-    assert tools.explicit_send()
-    assert tools.research_request() is None

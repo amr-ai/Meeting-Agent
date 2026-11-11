@@ -5,8 +5,20 @@ class ConversationConsole:
         self.roster = None
         self.speakers = None
         self.emit = emit
+        self.screen_state = None
 
     def display(self, data: dict) -> None:
+        visual = data.get('visual_context')
+        if visual is not None:
+            current = [(s.get('presenter'), s.get('width'), s.get('height'))
+                       for s in visual.get('screens', []) if s.get('fresh')]
+            state = (visual.get('connected'), visual.get('vision_enabled'), tuple(current))
+            if state != self.screen_state:
+                if current:
+                    self.emit('[Screen] Receiving: ' + ', '.join(f'{name} ({width}x{height})' for name, width, height in current))
+                else:
+                    self.emit('[Screen] No fresh shared-screen frames; waiting for video.')
+                self.screen_state = state
         roster = tuple(sorted((str(p['id']), p['name']) for p in data['participants'] if p['present']))
         active = tuple(sorted(p['name'] for p in data['active_speakers']))
         present_names = {name for _, name in roster}

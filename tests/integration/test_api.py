@@ -93,6 +93,12 @@ def test_authenticated_live_context_and_assistant_history(settings):
         assert result['messages'][0]['interrupted']
         second = client.get(path + '/live-context', headers=auth, params={'after': result['cursor']}).json()
         assert not second['messages']
+        persona_item = {**item, 'event_key': 'mariam-1', 'speaker': 'Mariam', 'text': 'Client objection'}
+        assert client.post(path + '/conversation', headers=auth, json=persona_item).status_code == 200
+        messages = client.get(path + '/live-context', headers=auth).json()['messages']
+        assert [m['speaker'] for m in messages] == [settings.assistant_name, 'Mariam']
+        invalid = {**persona_item, 'speaker': 'Unconfigured identity'}
+        assert client.post(path + '/conversation', headers=auth, json=invalid).status_code == 422
 
 
 def test_bridge_clock_latency_is_scoped_and_validated(settings):

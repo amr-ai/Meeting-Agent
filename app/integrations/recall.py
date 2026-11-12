@@ -43,7 +43,8 @@ class RecallClient:
         payload = {
             'meeting_url': validate_meeting_url(meeting_url), 'bot_name': s.assistant_name,
             'output_media': {'camera': {'kind': 'webpage', 'config': {'url': bridge_url}}},
-            'variant': {'google_meet': 'web_4_core'},
+            'variant': {'google_meet': 'web_4_core', 'zoom': 'web_4_core',
+                        'microsoft_teams': 'web_4_core'},
             'recording_config': {
                 'participant_events': {},
                 'include_bot_in_recording': {'audio': False},

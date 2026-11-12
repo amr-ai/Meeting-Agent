@@ -13,8 +13,7 @@ class ResponseGate:
     """Conservative one-utterance authorization, separate from model instructions."""
     def __init__(self, names: str, local: bool = False, decision_timeout: float = 5.0,
                  followup_seconds: float = 0, followup_until_stop: bool = False):
-        variants = [re.escape(normalize(n.strip())) for n in names.split(',') if n.strip()]
-        self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(variants) + r')(?!\w)')
+        self.set_names(names)
         self.local = local
         self.decision_timeout = decision_timeout
         self.claimed = False
@@ -38,6 +37,10 @@ class ResponseGate:
         self.available = local
         self.deadline = 0.0
         self.decided = asyncio.Event()
+
+    def set_names(self, names: str) -> None:
+        variants = [re.escape(normalize(n.strip())) for n in names.split(',') if n.strip()]
+        self.pattern = re.compile(r'(?<!\w)(?:' + '|'.join(variants) + r')(?!\w)')
 
     def reset(self) -> None:
         self.epoch += 1

@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import re
 import time
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import jwt
@@ -11,9 +12,34 @@ from app.config.settings import Settings
 
 
 def validate_meeting_url(value: str) -> str:
-    if not re.fullmatch(r'https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}', value):
-        raise ValueError('Use a canonical Google Meet URL without query parameters')
+    meeting_platform(value)
     return value
+
+
+def meeting_platform(value: str) -> str:
+    """Allow meeting links, never arbitrary URLs or redirect endpoints."""
+    error = 'Use an HTTPS Google Meet, Zoom /j/, or Microsoft Teams meeting link'
+    if len(value) > 4096 or any(c.isspace() or ord(c) < 32 for c in value) or '\\' in value:
+        raise ValueError(error)
+    try:
+        url = urlsplit(value)
+        if (url.scheme != 'https' or url.username or url.password or url.port
+                or url.fragment):
+            raise ValueError(error)
+        host = url.hostname or ''
+        if host == 'meet.google.com' and re.fullmatch(r'/[a-z]{3}-[a-z]{4}-[a-z]{3}', url.path) and not url.query:
+            return 'google_meet'
+        if (host == 'zoom.us' or host.endswith('.zoom.us')) and re.fullmatch(r'/j/\d{9,11}/?', url.path):
+            if set(parse_qs(url.query, keep_blank_values=True)) <= {'pwd', 'omn'}:
+                return 'zoom'
+        if host in {'teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft'}:
+            if (re.fullmatch(r'/l/meetup-join/[^/]+/\d+/?', url.path)
+                    or re.fullmatch(r'/meet/\d+/?', url.path)):
+                if set(parse_qs(url.query, keep_blank_values=True)) <= {'context', 'p'}:
+                    return 'microsoft_teams'
+    except ValueError:
+        pass
+    raise ValueError(error)
 
 
 def room_name(sid: str) -> str:

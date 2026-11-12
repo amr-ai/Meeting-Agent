@@ -88,6 +88,7 @@ class ConversationRequest(BaseModel):
     role: str = Field(pattern='^(user|assistant|control)$')
     text: str = Field(min_length=1, max_length=20000)
     interrupted: bool = False
+    speaker: str | None = Field(default=None, pattern='^(Khaled|Mariam|Youssef|Adam)$')
 
 
 class BridgeLatencyRequest(BridgeRequest):
@@ -292,7 +293,7 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
     @app.post('/api/meetings/{sid}/conversation', dependencies=[Depends(authorized)])
     async def conversation(sid: str, body: ConversationRequest):
         await meeting(sid)
-        speaker = s.assistant_name if body.role == 'assistant' else 'Unknown'
+        speaker = (body.speaker or s.assistant_name) if body.role == 'assistant' else 'Unknown'
         await app.state.store.add_conversation(sid, body.event_key, body.role, body.text,
             speaker=speaker, source='agent-playout' if body.role == 'assistant' else 'gemini-live',
             interrupted=body.interrupted)

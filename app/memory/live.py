@@ -42,22 +42,24 @@ class MeetingLink:
             log.error('meeting_background_failed', extra={'session_id': self.sid,
                                                         'error_type': type(task.exception()).__name__})
 
-    def record(self, event_key: str, role: str, text: str, interrupted: bool = False) -> None:
+    def record(self, event_key: str, role: str, text: str, interrupted: bool = False,
+               speaker: str | None = None) -> None:
         if not text.strip():
             return
         if len(text) > 20000:
             for index, offset in enumerate(range(0, len(text), 20000)):
                 self.record(f'{event_key}:part:{index}', role, text[offset:offset + 20000],
-                            interrupted=interrupted and offset + 20000 >= len(text))
+                            interrupted=interrupted and offset + 20000 >= len(text), speaker=speaker)
             return
+        event = {'event_key': event_key, 'role': role, 'text': text[:20000], 'interrupted': interrupted}
+        if role == 'assistant' and speaker:
+            event['speaker'] = speaker
         try:
-            self.pending.put_nowait({'event_key': event_key, 'role': role,
-                'text': text[:20000], 'interrupted': interrupted})
+            self.pending.put_nowait(event)
         except asyncio.QueueFull:
             self.telemetry.emit('conversation_queue_full')
             log.error('conversation_queue_full', extra={'session_id': self.sid})
-            task = asyncio.create_task(self.journal({'event_key': event_key, 'role': role,
-                'text': text[:20000], 'interrupted': interrupted}))
+            task = asyncio.create_task(self.journal(event))
             self.journal_tasks.add(task)
             task.add_done_callback(self.journal_finished)
 

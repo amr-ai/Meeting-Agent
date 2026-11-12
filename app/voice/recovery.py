@@ -42,7 +42,55 @@ class RecoveringRealtimeSession(RealtimeSession):
         self._recover_collision = False
         self._recover_abnormal = False
         self._native_tool_bindings = {}
+        self._persona_rollback = None
+        self._recover_persona = False
+        self._persona_failed = False
         super().__init__(model)
+
+    async def change_persona(self, voice, instructions, deadline_seconds=12):
+        """Pinned SDK transaction: same RTC session/history, fresh Gemini setup.
+
+        A resumed provider session retains its old voice, so force fresh history replay.
+        Do not report success until setup and history synchronization release the lock.
+        """
+        if self._persona_rollback is not None:
+            raise RuntimeError('Persona transition already active')
+        previous = (self._opts.voice, self._opts.instructions)
+        old_session = self._active_session
+        if old_session is None:
+            raise RuntimeError('Voice connection is not ready')
+        self._persona_rollback = previous
+        self._persona_failed = False
+        self._opts.voice, self._opts.instructions = voice, instructions
+        self._mark_restart_needed()
+        try:
+            await self._wait_persona_connection(old_session, deadline_seconds)
+            if self._persona_failed:
+                raise RuntimeError('Persona setup rejected; original voice restored')
+        except BaseException:
+            if not self._persona_failed:
+                self._opts.voice, self._opts.instructions = previous
+                failed_session = self._active_session
+                self._mark_restart_needed()
+                # Rollback also has a deadline; a real network outage remains visible.
+                try:
+                    await asyncio.shield(self._wait_persona_connection(failed_session, deadline_seconds))
+                except Exception:
+                    log.warning('persona_rollback_connection_unavailable')
+            raise
+        finally:
+            self._persona_rollback = None
+
+    async def _wait_persona_connection(self, old_session, deadline_seconds):
+        async with asyncio.timeout(deadline_seconds):
+            while True:
+                async with self._session_lock:
+                    if (self._active_session is not None and self._active_session is not old_session
+                            and not self._session_should_close.is_set()):
+                        return
+                if self._main_atask.done():
+                    raise RuntimeError('Voice connection ended during persona switch')
+                await asyncio.sleep(.05)
 
     def register_native_tool(self, call_id, binding):
         if call_id not in self._open_call_ids:
@@ -103,6 +151,13 @@ class RecoveringRealtimeSession(RealtimeSession):
                     log.warning('visual_reply_scheduler_unavailable')
 
     def _emit_error(self, error: Exception, recoverable: bool) -> None:
+        if not recoverable and self._persona_rollback is not None and not self._persona_failed:
+            # One bounded rollback before the SDK closes the AgentSession.
+            self._opts.voice, self._opts.instructions = self._persona_rollback
+            self._persona_failed = True
+            self._recover_persona = True
+            super()._emit_error(error, recoverable=True)
+            return
         if (recoverable and ('1006' == str(getattr(error, 'code', '')) or
                              '1006' in str(error) and 'abnormal closure' in str(error).casefold())
                 and self._session_resumption_handle is not None and not self._msg_ch.closed):
@@ -136,6 +191,14 @@ class RecoveringRealtimeSession(RealtimeSession):
                 await super()._main_task()
                 return
             except APIConnectionError:
+                if self._recover_persona and not self._msg_ch.closed:
+                    self._recover_persona = False
+                    await self._close_active_session()
+                    self._session_resumption_handle = None
+                    self._resumption_chat_ctx = None
+                    self._fresh_session_needed = True
+                    self._num_retries = 0
+                    continue
                 if not self._recover_collision or self._msg_ch.closed:
                     raise
                 self._recover_collision = False
@@ -149,6 +212,13 @@ class RecoveringRealtimeSession(RealtimeSession):
 
 
 class RecoveringRealtimeModel(RealtimeModel):
+    async def change_persona(self, voice, instructions):
+        sessions = [session for session in self._sessions if not session._msg_ch.closed]
+        if len(sessions) != 1:
+            raise RuntimeError('Expected one active voice session')
+        await sessions[0].change_persona(voice, instructions)
+        self._opts.voice = voice
+
     def push_screen_image(self, call_id, encoded, question=''):
         return any(session.push_screen_image(call_id, encoded, question) for session in self._sessions)
 

@@ -54,7 +54,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     settings = Settings()
     print('Only use meetings whose participants consent to the assistant and transcription.')
-    meeting_url = input('Authorized, consenting Google Meet URL: ').strip()
+    meeting_url = input('Authorized, consenting Google Meet / Zoom / Teams URL: ').strip()
     try:
         validate_meeting_url(meeting_url)
     except ValueError as exc:
@@ -109,7 +109,7 @@ def main() -> int:
                 print('[Screen] ' + screen_message, flush=True)
             else:
                 print('[Screen] Runtime capability status unavailable; restart services to load screen diagnostics.', flush=True)
-            print('Sending the assistant to Google Meet. Admit it if Meet asks...', flush=True)
+            print('Sending the assistant to the meeting. Admit it if the platform asks...', flush=True)
             response = client.post(settings.api_base_url.rstrip('/') + '/api/meetings', headers=auth,
                 json={'meeting_url': meeting_url, 'consent_confirmed': True})
             response.raise_for_status()

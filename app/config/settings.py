@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     gemini_model: str = 'gemini-3.8-live'
     gemini_api_version: str = 'v1beta'
     gemini_silence_duration_ms: int = Field(default=300, ge=100, le=2000)
-    gemini_voice: str = 'Zubenelgenubi'
+    gemini_voice: str = 'Iapetus'
     input_languages: str = 'ar,en'
     meeting_followup_seconds: float = Field(default=30, ge=0, le=120)
     meeting_followup_until_stop: bool = True

@@ -1,13 +1,13 @@
 # Meeting Voice Agent
 
-Khaled is a realtime AI assistant for Google Meet and browser voice conversations.
+Khaled is a realtime AI assistant for Google Meet, Zoom, Microsoft Teams and browser voice conversations.
 He speaks Arabic and English, answers questions, searches the web, uses meeting
 chat and understands shared screens when asked.
 
 ## Quick start (Windows)
 
 Requirements: Python 3.11+ (3.13 recommended), Google Gemini API access and a
-LiveKit project. Google Meet additionally needs Recall.ai and ngrok.
+LiveKit project. Meeting platforms additionally need Recall.ai and ngrok.
 
 1. Run `Run-Agent.cmd`. On first use it creates `.env` and prompts you to fill in credentials.
 2. Configure Google and LiveKit values in `.env`, then run the command again.
@@ -23,18 +23,25 @@ Use [.env.example](.env.example) for available settings. Keep your real `.env` l
 
 - **Browser voice:** `GOOGLE_API_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`.
   The launcher generates `ADMIN_API_KEY` and `BRIDGE_SIGNING_SECRET` on first setup.
-- **Google Meet:** `RECALL_API_KEY`, `RECALL_WEBHOOK_SECRET`, `RECALL_REGION`,
+- **Meeting platforms:** `RECALL_API_KEY`, `RECALL_WEBHOOK_SECRET`, `RECALL_REGION`,
   `NGROK_AUTHTOKEN` and `PUBLIC_BASE_URL` (your ngrok HTTPS origin).
 - **Web search:** `TAVILY_API_KEY`.
 - **Screen understanding:** set `SCREEN_ENABLED=true`, `VISION_ENABLED=true` and
   `VISION_PASSIVE_ENABLED=false` for analysis only when requested. Provider charges apply.
 
-Defaults: Gemini Live `gemini-3.8-live`, API `v1beta`, voice `Zubenelgenubi`,
+Defaults: Gemini Live `gemini-3.8-live`, API `v1beta`, voice `Iapetus`,
 languages `ar,en`. Restart services after changing configuration.
 
 ## Join a meeting
 
-1. Run `Join-Meeting.cmd` and paste the Google Meet URL.
+Supported links: canonical Google Meet links, Zoom `/j/<meeting-id>` links (including
+`pwd`), and Teams `/l/meetup-join/...` or `/meet/<id>` links. Host admission and
+organization recording/chat policies still apply. Provider support is not a guarantee
+that a particular organization's meeting will admit the bot.
+
+### Command-line meeting launcher
+
+1. Run `Join-Meeting.cmd` and paste the Google Meet, Zoom or Teams URL.
 2. Admit Khaled if the meeting asks. Participants must consent to the assistant and transcription.
 3. Call **Khaled / خالد** to start talking to him. He keeps listening for follow-up
    questions from the activated caller across pauses. Ask him to be quiet to return
@@ -55,9 +62,40 @@ session lifetime still applies (`SESSION_MAX_SECONDS`, default two hours).
 
 ## How it works
 
+### Voice personas
+
+Every new voice runtime starts as **Khaled (Iapetus)**. The other roles are
+**Mariam (Kore)**, an involved client in a role-play; **Youssef (Charon)**, a practical
+project manager; and **Adam (Puck)**, an analytical technical lead. They share the
+meeting context and tools but have distinct Egyptian Arabic conversational styles.
+Mariam's approvals are simulated feedback, not real organizational authorization.
+
+Ask naturally: “يا خالد هات مريم”, “خلينا نسمع رأي آدم”, or “يا مريم رجعيني لخالد”.
+The Live model interprets the request and calls a guarded switching tool; mentioning
+a name or a persona recommending a colleague does not itself switch roles. After a
+successful switch, use the active persona's name to wake it. Silence does not stop
+the conversation; an explicit stop still returns it to listening only.
+
+Switching keeps the Recall bot, LiveKit room and conversation history. Only the
+Gemini connection restarts with the new voice and prompt. A switch can introduce
+a connection pause (12-second setup deadline, plus up to 12 seconds for rollback).
+Actual latency and expressive delivery require a live listening test; naturalness
+is prompted, not guaranteed. Ordinary turns do not add a separate routing-model call.
+Failures retain the previous identity and attempt to restore its voice. A complete
+network outage can still prevent recovery. Restarting a worker starts as Khaled.
+
+Requested voices `Nika` and `Koda` were not in the installed Gemini Live catalogue;
+the user approved `Kore` and `Charon` instead. No silent substitutions are made.
+Reference: [Google Live voice documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-language-voice).
+Persona definitions: `app/agent/personas.py`; switch guard: `app/agent/persona_switch.py`.
+Spoken replies are archived with the active persona's name. The existing independent
+automatic text-chat responder remains Khaled; spoken persona switching controls voice.
+
+### Runtime
+
 ```mermaid
 flowchart LR
-    Meet[Google Meet] <--> Recall[Recall bot / media bridge]
+    Meet[Google Meet / Zoom / Teams] <--> Recall[Recall bot / media bridge]
     Browser[Browser voice page] <--> LiveKit
     Recall <--> LiveKit
     LiveKit <--> Worker[Python voice worker]
@@ -69,7 +107,7 @@ flowchart LR
 ```
 
 Gemini Live handles native audio. LiveKit transports it. Recall connects the bot
-to Meet and supplies meeting events/media. LangGraph orchestrates tools, outside
+to the meeting platform and supplies meeting events/media. LangGraph orchestrates tools, outside
 the audio stream.
 
 ## Project files

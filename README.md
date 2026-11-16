@@ -60,6 +60,33 @@ Screen images are sent for requested analysis; receiving a share does not trigge
 continuous analysis. Silence does not itself end the conversation; the configured
 session lifetime still applies (`SESSION_MAX_SECONDS`, default two hours).
 
+## Speech reliability and memory
+
+Audio passes through local WebRTC noise suppression before Gemini Live's
+lower-sensitivity speech detector. This adds no separate AI service or turn-ending
+wait. Set `VOICE_NOISE_SUPPRESSION=false` to bypass the denoiser if needed.
+It reduces background noise; it cannot isolate overlapping speakers in a mixed
+meeting track. Speaker names still come from Recall, without blocking replies.
+
+Late final transcripts for an earlier known utterance update stored memory without
+replacing the current question. Unconfirmed speech activity ends with the provider's
+speech-end event or a bounded candidate timeout; this never silences the conversation.
+Repeated tool-result notification IDs cannot grant a second spoken response.
+Diagnostics include a source revision and gate rejection reasons without credentials.
+
+Activity hints and duplicate transcript callbacks do not authorize another reply.
+A fresh spoken request or an authorized tool result is required. Silence keeps
+the active conversation open without generating repeated offers of help.
+
+All received final speech transcripts and published assistant transcripts are kept
+in SQLite and `data/transcripts/<session-id>.jsonl` / `.txt`, including persona,
+source and interrupted status. Native ASR and Recall are labeled as separate
+hypotheses where attribution is uncertain. The local outbox keeps writing during
+API outages and replays with stable IDs after recovery. Observation timestamps are
+preserved. `meeting_context` retrieves older discussion; it does not resend the
+entire meeting every turn. Retention still follows `RETENTION_DAYS` (30 by default).
+This saves received text, not a guarantee that ASR recognized every spoken word.
+
 ## How it works
 
 ### Voice personas

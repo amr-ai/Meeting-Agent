@@ -165,7 +165,8 @@ def test_replayed_conversation_keeps_original_observation_time(settings):
     from tests.integration.test_api import FakeLiveKit, FakeRecall
     with TestClient(create_app(settings, FakeLiveKit(), FakeRecall())) as client:
         auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-        sid = client.post('/api/local', headers=auth).json()['session_id']
+        sid = client.post('/api/meetings', headers=auth, json={
+            'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}).json()['session_id']
         event = {'event_key': 'outage-message', 'role': 'assistant', 'speaker': 'Mariam',
                  'text': 'Recorded while offline', 'observed_at': 1700000000.25}
         url = f'/api/meetings/{sid}/conversation'

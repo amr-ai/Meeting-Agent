@@ -104,8 +104,9 @@ class Store:
                 return [dict(row) for row in await cursor.fetchall()]
 
     async def create(self, sid: str, mode: str, lifetime: int) -> dict:
-        await self.execute('INSERT INTO meetings VALUES (?,NULL,?,?,?,?)',
-                           (sid, mode, 'starting', time.time(), time.time() + lifetime))
+        created = time.time()
+        await self.execute('INSERT INTO meetings (id,mode,status,created,expires) VALUES (?,?,?,?,?)',
+                           (sid, mode, 'starting', created, created + lifetime))
         return await self.get(sid)
 
     async def get(self, sid: str) -> dict | None:

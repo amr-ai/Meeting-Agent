@@ -1,8 +1,11 @@
 import json
+import time
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.meeting.security import sign_bridge
 from tests.unit.test_security import signed_headers
 
 
@@ -26,6 +29,7 @@ class FakeLiveKit:
 class FakeRecall:
     async def create(self, meeting_url, bridge_url):
         assert bridge_url.startswith('https://agent.example/bridge#')
+        self.bridge_url = bridge_url
         return {'id': 'provider-bot'}
 
     async def leave(self, bot_id):
@@ -38,20 +42,31 @@ class FakeRecall:
         return None
 
 
-def test_authorized_local_session_renewal_and_revocation(settings):
+def test_meeting_bridge_session_renewal_and_revocation(settings):
     lk = FakeLiveKit()
-    with TestClient(create_app(settings, lk, FakeRecall())) as client:
+    recall = FakeRecall()
+    with TestClient(create_app(settings, lk, recall)) as client:
         auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-        assert client.post('/api/local').status_code == 401
-        created = client.post('/api/local', headers=auth).json()
-        sid = created['session_id']
-        bridge = client.post('/api/bridge/session', json={'token': created['bridge_token']})
+        body = {'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}
+        assert client.post('/api/meetings', json=body).status_code == 401
+        sid = client.post('/api/meetings', headers=auth, json=body).json()['session_id']
+        assert client.get('/bridge').status_code == 200
+        bridge = client.post('/api/bridge/session', json={'token': recall.bridge_url.split('#', 1)[1]})
         assert bridge.status_code == 200
         assert bridge.json()['session_id'] == sid
         assert client.get(f'/api/meetings/{sid}/transcript').status_code == 401
         assert client.post(f'/api/meetings/{sid}/leave', headers=auth).status_code == 200
         assert client.post('/api/bridge/session', json={'token': bridge.json()['bridge_token']}).status_code == 410
         assert sid not in lk.rooms
+
+
+def test_health_identifies_the_current_api_instance(settings):
+    with TestClient(create_app(settings, FakeLiveKit(), FakeRecall())) as client:
+        first = client.get('/health').json()['instance_id']
+        assert first
+        assert client.get('/health').json()['instance_id'] == first
+    with TestClient(create_app(settings, FakeLiveKit(), FakeRecall())) as client:
+        assert client.get('/health').json()['instance_id'] != first
 
 
 def test_meeting_join_signed_webhook_and_deletion(settings):
@@ -77,10 +92,34 @@ def test_meeting_join_signed_webhook_and_deletion(settings):
         assert client.get(f'/api/meetings/{sid}', headers=auth).status_code == 404
 
 
+def test_meeting_join_with_existing_extended_schema(settings):
+    recall = FakeRecall()
+    app = create_app(settings, FakeLiveKit(), recall)
+    with TestClient(app) as client:
+        store = app.state.store
+        client.portal.call(store.execute, 'ALTER TABLE meetings ADD COLUMN project_id TEXT')
+        old_sid = str(uuid4())
+        now = time.time()
+        client.portal.call(store.execute, '''INSERT INTO meetings
+            (id,mode,status,created,expires,project_id) VALUES (?,'meeting','done',?,?,'existing')''',
+            (old_sid, now - 60, now))
+
+        auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
+        joined = client.post('/api/meetings', headers=auth, json={
+            'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True})
+        assert joined.status_code == 200
+        token = recall.bridge_url.split('#', 1)[1]
+        bridge = client.post('/api/bridge/session', json={'token': token})
+        assert bridge.status_code == 200
+        assert bridge.json()['session_id'] == joined.json()['session_id']
+        assert client.portal.call(store.get, old_sid)['project_id'] == 'existing'
+
+
 def test_authenticated_live_context_and_assistant_history(settings):
     with TestClient(create_app(settings, FakeLiveKit(), FakeRecall())) as client:
         auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-        sid = client.post('/api/local', headers=auth).json()['session_id']
+        sid = client.post('/api/meetings', headers=auth, json={
+            'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}).json()['session_id']
         path = f'/api/meetings/{sid}'
         assert client.get(path + '/live-context').status_code == 401
         item = {'event_key': 'assistant-1', 'role': 'assistant', 'text': 'Earlier reply', 'interrupted': True}
@@ -102,11 +141,12 @@ def test_authenticated_live_context_and_assistant_history(settings):
 
 
 def test_bridge_clock_latency_is_scoped_and_validated(settings):
-    with TestClient(create_app(settings, FakeLiveKit(), FakeRecall())) as client:
+    recall = FakeRecall()
+    with TestClient(create_app(settings, FakeLiveKit(), recall)) as client:
         auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-        created = client.post('/api/local', headers=auth).json()
-        sid = created['session_id']
-        item = {'token': created['bridge_token'], 'turn_id': 'measured-turn', 'duration_ms': 1250,
+        sid = client.post('/api/meetings', headers=auth, json={
+            'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}).json()['session_id']
+        item = {'token': recall.bridge_url.split('#', 1)[1], 'turn_id': 'measured-turn', 'duration_ms': 1250,
                 'speech_end_ms': 100, 'first_received_audio_ms': 1350, 'clock_origin_ms': 100000}
         assert client.post('/api/bridge/latency', json={**item, 'token': 'invalid'}).status_code == 401
         assert client.post('/api/bridge/latency', json={**item, 'duration_ms': 10}).status_code == 422
@@ -117,43 +157,24 @@ def test_bridge_clock_latency_is_scoped_and_validated(settings):
         assert report['samples'] == 1 and report['p50_ms'] == 1250
 
 
-def test_local_ui_needs_no_admin_key_and_returns_only_session_capability(settings):
-    lk = FakeLiveKit()
-    with TestClient(create_app(settings, lk, FakeRecall()), base_url='http://localhost:8000',
-                    client=('127.0.0.1', 50000)) as client:
-        headers = {'Origin': 'http://localhost:8000', 'X-Voice-UI': '1'}
-        response = client.post('/api/ui/session', headers=headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert set(data) == {'session_id', 'bridge_token'}
-        assert settings.admin_api_key.get_secret_value() not in response.text
-        assert client.post('/api/local').status_code == 401
-        assert client.post('/api/ui/leave', headers=headers,
-                           json={'token': data['bridge_token']}).status_code == 200
-        assert data['session_id'] not in lk.rooms
-        assert client.post('/api/bridge/session', json={'token': data['bridge_token']}).status_code == 410
-
-
-def test_keyless_ui_rejects_public_hosts_cross_origin_and_forwarded_requests(settings):
-    with TestClient(create_app(settings, FakeLiveKit(), FakeRecall()), base_url='http://localhost:8000',
-                    client=('127.0.0.1', 50000)) as client:
-        valid = {'Origin': 'http://localhost:8000', 'X-Voice-UI': '1'}
-        for headers in ({}, {**valid, 'Origin': 'https://evil.example'},
-                        {**valid, 'Host': 'public.ngrok-free.dev'},
-                        {**valid, 'X-Forwarded-For': '127.0.0.1'},
-                        {**valid, 'Host': 'evil.example', 'Origin': 'http://evil.example'}):
-            assert client.post('/api/ui/session', headers=headers).status_code == 403
-    with TestClient(create_app(settings, FakeLiveKit(), FakeRecall()), base_url='http://localhost:8000',
-                    client=('192.0.2.1', 50000)) as client:
-        assert client.post('/api/ui/session', headers=valid).status_code == 403
-
-
-def test_local_ui_cannot_leave_a_meeting_with_its_bridge_token(settings):
-    from app.meeting.security import sign_bridge
+def test_standalone_browser_voice_routes_are_removed(settings):
     with TestClient(create_app(settings, FakeLiveKit(), FakeRecall()), base_url='http://localhost:8000',
                     client=('127.0.0.1', 50000)) as client:
         auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-        sid = client.post('/api/meetings', headers=auth, json={
-            'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}).json()['session_id']
-        assert client.post('/api/ui/leave', headers={'Origin': 'http://localhost:8000', 'X-Voice-UI': '1'},
-                           json={'token': sign_bridge(sid, settings)}).status_code == 403
+        headers = {'Origin': 'http://localhost:8000', 'X-Voice-UI': '1'}
+        assert client.get('/').status_code == 404
+        assert client.get('/static/index.html').status_code == 404
+        assert client.post('/api/local', headers=auth).status_code == 404
+        assert client.post('/api/ui/session', headers=headers).status_code == 404
+        assert client.post('/api/ui/leave', headers=headers).status_code == 404
+
+
+def test_bridge_rejects_legacy_local_session(settings):
+    lk = FakeLiveKit()
+    app = create_app(settings, lk, FakeRecall())
+    with TestClient(app) as client:
+        sid = str(uuid4())
+        client.portal.call(app.state.store.create, sid, 'local', 7200)
+        response = client.post('/api/bridge/session', json={'token': sign_bridge(sid, settings)})
+        assert response.status_code == 403
+        assert sid not in lk.rooms

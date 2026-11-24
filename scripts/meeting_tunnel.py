@@ -16,29 +16,30 @@ from app.meeting.security import validate_meeting_url
 from app.observability.conversation import ConversationConsole
 
 
-def health_error(client: httpx.Client, origin: str) -> str | None:
+def read_health(client: httpx.Client, origin: str) -> tuple[dict | None, str | None]:
     try:
         response = client.get(origin.rstrip('/') + '/health', timeout=3)
         if response.status_code != 200:
             ngrok_error = response.headers.get('ngrok-error-code', '')
             detail = f' ({ngrok_error})' if ngrok_error.startswith('ERR_NGROK_') and ngrok_error[10:].isdigit() else ''
-            return f'HTTP {response.status_code}{detail}'
-        if response.json().get('status') in {'ok', 'degraded'}:
-            return None
+            return None, f'HTTP {response.status_code}{detail}'
+        health = response.json()
+        if health.get('status') in {'ok', 'degraded'}:
+            return health, None
     except httpx.HTTPError as exc:
-        return type(exc).__name__
+        return None, type(exc).__name__
     except (ValueError, AttributeError):
         pass
-    return 'unexpected health response'
+    return None, 'unexpected health response'
 
 
-def wait_ready(client: httpx.Client, origin: str, process: subprocess.Popen, seconds: int, log_name: str) -> None:
+def wait_ready(client: httpx.Client, origin: str, process: subprocess.Popen, seconds: int, log_name: str) -> dict:
     deadline = time.monotonic() + seconds
     error = None
     while time.monotonic() < deadline:
-        error = health_error(client, origin)
-        if error is None:
-            return
+        health, error = read_health(client, origin)
+        if health is not None:
+            return health
         exit_code = process.poll()
         if exit_code is not None:
             raise RuntimeError(f'Startup process exited with code {exit_code}. See data/{log_name}.')
@@ -96,24 +97,29 @@ def main() -> int:
         try:
             api_port = urlparse(settings.api_base_url).port or 80
             (ROOT / 'data').mkdir(exist_ok=True)
-            if health_error(client, settings.api_base_url) is not None:
+            runtime_health, _ = read_health(client, settings.api_base_url)
+            if runtime_health is None:
                 print('Starting API and voice worker...', flush=True)
                 log = stack.enter_context((ROOT / 'data/meeting-services.log').open('w', encoding='utf-8'))
-                process = subprocess.Popen([sys.executable, str(ROOT / 'scripts/launch.py'), '--no-browser'],
+                process = subprocess.Popen([sys.executable, str(ROOT / 'scripts/launch.py')],
                     cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
                 owned.append(process)
-                wait_ready(client, settings.api_base_url, process, 180, 'meeting-services.log')
-            runtime_health = client.get(settings.api_base_url.rstrip('/') + '/health').json()
-            if runtime_health.get('protocol_version', 0) < (12 if settings.screen_enabled else 10):
-                raise RuntimeError('An older API is still running. Close the old Run-Agent.cmd window, then restart Join-Meeting.cmd.')
-            if health_error(client, settings.public_base_url) is not None:
+                runtime_health = wait_ready(client, settings.api_base_url, process, 180, 'meeting-services.log')
+            instance_id = runtime_health.get('instance_id')
+            if not instance_id or runtime_health.get('protocol_version', 0) < (12 if settings.screen_enabled else 10):
+                raise RuntimeError('An older API is still running. Close the previous launcher, then run Start-Meeting-Tunnel.cmd again.')
+            public_health, _ = read_health(client, settings.public_base_url)
+            if public_health is None:
                 print('Starting public audio tunnel...', flush=True)
                 log = stack.enter_context((ROOT / 'data/meeting-tunnel.log').open('w', encoding='utf-8'))
                 process = subprocess.Popen([executable, 'http', f'http://127.0.0.1:{api_port}', '--url', settings.public_base_url,
                     '--log', 'stdout', '--log-format', 'json', '--log-level', 'info'],
                     cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
                 owned.append(process)
-                wait_ready(client, settings.public_base_url, process, 45, 'meeting-tunnel.log')
+                public_health = wait_ready(client, settings.public_base_url, process, 45, 'meeting-tunnel.log')
+            if public_health.get('instance_id') != instance_id:
+                raise RuntimeError(f'The public tunnel reaches a different API. Point it to port {api_port} '
+                                   'and run Start-Meeting-Tunnel.cmd again.')
             runtime_screen = runtime_health.get('screen_features')
             if runtime_screen is not None:
                 screen_message = ('available on request; voice input runs independently' if runtime_screen.get('capture') and runtime_screen.get('vision') else

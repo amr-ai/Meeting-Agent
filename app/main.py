@@ -105,6 +105,7 @@ class BridgeLatencyRequest(BridgeRequest):
 def create_app(settings: Settings | None = None, livekit=None, recall=None, chat_responder=None,
                vision_provider=None) -> FastAPI:
     s = settings or Settings()
+    instance_id = uuid4().hex
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -179,56 +180,15 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         healthy = (task is not None and not task.done() and not app.state.monitor.done()
                    and all(not task.done() for task in app.state.chat.tasks))
         return {'status': 'ok' if healthy and not failed[0]['count'] else 'degraded',
+                'instance_id': instance_id,
                 'protocol_version': 12 if s.screen_enabled else 10,
                 'screen_features': {'capture': s.screen_enabled, 'vision': s.screen_enabled and s.vision_enabled,
                                     'passive': s.screen_enabled and s.vision_enabled and s.vision_passive_enabled},
                 'dead_letter_events': failed[0]['count'], 'monitor_errors': app.state.monitor_errors}
 
-    @app.get('/')
-    async def index():
-        return FileResponse(ROOT / 'static/index.html')
-
     @app.get('/bridge')
     async def bridge():
         return FileResponse(ROOT / 'static/bridge/index.html')
-
-    @app.post('/api/local', dependencies=[Depends(authorized)])
-    async def local():
-        sid = str(uuid4())
-        m = await app.state.store.create(sid, 'local', s.session_max_seconds)
-        try:
-            await app.state.lk.ensure(m)
-            await app.state.store.update(sid, 'active')
-        except Exception:
-            await app.state.store.update(sid, 'failed')
-            raise HTTPException(502, 'LiveKit session could not be created') from None
-        return {'session_id': sid, 'bridge_token': sign_bridge(sid, s)}
-
-    async def local_browser(request: Request) -> None:
-        # The public Recall tunnel must never become a keyless admin proxy.
-        # Require loopback peer, loopback Host and an explicit same-origin UI request.
-        if (not request.client or request.client.host not in {'127.0.0.1', '::1'} or
-                request.url.hostname not in {'localhost', '127.0.0.1', '::1'} or
-                request.headers.get('origin') != str(request.base_url).rstrip('/') or
-                request.headers.get('x-voice-ui') != '1' or
-                any(h in request.headers for h in ('forwarded', 'x-forwarded-for', 'x-forwarded-host'))):
-            raise HTTPException(403, 'Open the voice page on localhost on this computer')
-
-    @app.post('/api/ui/session', dependencies=[Depends(local_browser)])
-    async def ui_session():
-        # Settings already holds .env credentials. Return only this session's capability.
-        return await local()
-
-    @app.post('/api/ui/leave', dependencies=[Depends(local_browser)])
-    async def ui_leave(body: BridgeRequest):
-        try:
-            sid = verify_bridge(body.token, s)
-        except (jwt.PyJWTError, ValueError):
-            raise HTTPException(401, 'Invalid or expired voice session') from None
-        m = await meeting(sid)
-        if m['mode'] != 'local':
-            raise HTTPException(403, 'This endpoint is for local voice sessions')
-        return await leave(sid)
 
     @app.post('/api/meetings', dependencies=[Depends(authorized)])
     async def join(body: JoinRequest):
@@ -359,6 +319,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         except (jwt.PyJWTError, ValueError):
             raise HTTPException(401, 'Invalid or expired bridge session') from None
         m = await meeting(sid)
+        if m['mode'] != 'meeting':
+            raise HTTPException(403, 'The voice bridge requires a meeting session')
         if m['status'] in {'left', 'done', 'failed'} or time.time() > m['expires']:
             raise HTTPException(410, 'Session has ended')
         await app.state.lk.ensure(m)
@@ -525,8 +487,6 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
                         await lk.cleanup(sid)
                     else:
                         await lk.ensure(m)
-                elif m['mode'] == 'local':
-                    await lk.ensure(m)
             if m['bot_id']:
                 marker = await store.rows("SELECT text FROM memory WHERE meeting_id=? AND kind='reconciled'", (sid,))
                 if marker:

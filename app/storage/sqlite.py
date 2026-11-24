@@ -29,7 +29,10 @@ class Store:
         PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS meetings (
           id TEXT PRIMARY KEY, bot_id TEXT UNIQUE, mode TEXT NOT NULL,
-          status TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL);
+          status TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, persona TEXT);
+        CREATE TABLE IF NOT EXISTS meeting_invites (
+          meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+          url TEXT NOT NULL, replacement_id TEXT REFERENCES meetings(id) ON DELETE SET NULL);
         CREATE TABLE IF NOT EXISTS events (
           id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
           payload TEXT NOT NULL, processed INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
@@ -70,6 +73,10 @@ class Store:
             columns = {r[1] for r in await cursor.fetchall()}
         if 'received_at' not in columns:
             await self.db.execute('ALTER TABLE events ADD COLUMN received_at REAL')
+        async with self.db.execute('PRAGMA table_info(meetings)') as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if 'persona' not in columns:
+            await self.db.execute('ALTER TABLE meetings ADD COLUMN persona TEXT')
         await self.db.commit()
 
     async def close(self) -> None:
@@ -103,11 +110,21 @@ class Store:
             async with self.db.execute(sql, args) as cursor:
                 return [dict(row) for row in await cursor.fetchall()]
 
-    async def create(self, sid: str, mode: str, lifetime: int) -> dict:
+    async def create(self, sid: str, mode: str, lifetime: float, *, persona: str | None = None,
+                     meeting_url: str | None = None, replaces: str | None = None) -> dict:
         created = time.time()
-        await self.execute('INSERT INTO meetings (id,mode,status,created,expires) VALUES (?,?,?,?,?)',
-                           (sid, mode, 'starting', created, created + lifetime))
+        async with self.transaction() as db:
+            await db.execute('INSERT INTO meetings (id,mode,status,created,expires,persona) VALUES (?,?,?,?,?,?)',
+                             (sid, mode, 'starting', created, created + lifetime, persona))
+            if meeting_url is not None:
+                await db.execute('INSERT INTO meeting_invites (meeting_id,url) VALUES (?,?)', (sid, meeting_url))
+            if replaces is not None:
+                await db.execute('UPDATE meeting_invites SET replacement_id=? WHERE meeting_id=?', (sid, replaces))
         return await self.get(sid)
+
+    async def invitation(self, sid: str) -> dict | None:
+        rows = await self.rows('SELECT url,replacement_id FROM meeting_invites WHERE meeting_id=?', (sid,))
+        return rows[0] if rows else None
 
     async def get(self, sid: str) -> dict | None:
         rows = await self.rows('SELECT * FROM meetings WHERE id=?', (sid,))

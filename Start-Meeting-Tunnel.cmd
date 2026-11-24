@@ -18,7 +18,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -m scripts.meeting_tunnel
+".venv\Scripts\python.exe" -m scripts.meeting_tunnel --dashboard
 if errorlevel 1 (
     pause
     exit /b 1

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sprints · Meeting Desk</title>
+  <link rel="stylesheet" href="/static/dashboard/dashboard.css">
+  <script type="module" src="/static/dashboard/dashboard.js"></script>
+</head>
+<body>
+  <header class="shell topbar">
+    <a class="brand" href="/dashboard"><span class="brand-mark" aria-hidden="true">S</span><span>Sprints <small>Meeting Desk</small></span></a>
+    <span class="connection" id="connection" role="status"><i></i> Checking service</span>
+  </header>
+  <main class="shell desk">
+    <div class="heading">
+      <h1>Bring your team<br>into the <em>meeting.</em></h1>
+      <p>Pick a teammate and invite them to a call you're already in.</p>
+    </div>
+    <div class="workspace">
+      <form class="invite" id="invite">
+        <div class="invite-heading"><span class="invite-mark" aria-hidden="true">↗</span><h2>Send an invite</h2></div>
+        <label for="meeting-url">Meeting link</label>
+        <input type="url" id="meeting-url" name="meeting-url" placeholder="https://meet.google.com/…" autocomplete="off" required>
+        <p class="platforms">Google Meet, Zoom or Microsoft Teams</p>
+        <div class="selection" id="selection">Select a teammate from the roster.</div>
+        <button class="send" id="send" type="submit" aria-describedby="invite-consent" disabled>Send join request <span aria-hidden="true">↗</span></button>
+        <p class="invite-consent" id="invite-consent">Sending confirms participants agree to the assistant and transcription.</p>
+        <p id="feedback" class="feedback" role="status"></p>
+      </form>
+      <section class="roster" aria-labelledby="roster-heading">
+        <header class="roster-heading"><h2 id="roster-heading">Your team</h2><span>4 teammates</span></header>
+        <div class="cards" id="cards"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

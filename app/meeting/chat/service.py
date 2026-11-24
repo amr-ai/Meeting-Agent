@@ -5,6 +5,7 @@ import time
 
 from pydantic import SecretStr
 
+from app.agent.personas import PERSONAS
 from app.meeting.chat.mention_detector import MentionDetector
 from app.meeting.chat.models import ENDED
 from app.meeting.chat.responder import ChatReplyWorkflow
@@ -22,6 +23,8 @@ class ChatService:
         self.repo = ChatRepository(store)
         self.sender = ChatSender(store, recall, settings)
         self.detector = MentionDetector(settings.wake_names, settings.chat_followup_seconds)
+        self.persona_detectors = {key: MentionDetector(persona.names, settings.chat_followup_seconds)
+                                  for key, persona in PERSONAS.items()}
         self.workflow = ChatReplyWorkflow(http, settings, responder)
         self.tasks: list[asyncio.Task] = []
         self.locks: dict[str, asyncio.Lock] = {}
@@ -58,7 +61,9 @@ class ChatService:
             threads = await self.store.rows('SELECT * FROM chat_threads WHERE meeting_id=? AND participant_id=?',
                                            (sid, row['participant_id'])) if row['participant_id'] else []
             start = time.perf_counter()
-            decision = self.detector.decide(row['content'], threads[0] if threads else None, row['event_time'])
+            persona = meeting.get('persona')
+            detector = self.persona_detectors.get(persona, self.detector)
+            decision = detector.decide(row['content'], threads[0] if threads else None, row['event_time'])
             await self.repo.metric(sid, mid, 'mention_detection', (time.perf_counter() - start) * 1000)
             if decision not in {'direct', 'followup'}:
                 await self.finish(mid, decision)
@@ -81,9 +86,11 @@ class ChatService:
                     relevant = await context(self.store, sid, row['content'], limit=10000)
                     start = time.perf_counter()
                     async with asyncio.timeout(35):
-                        generated = await self.workflow.run_details({k: row[k] for k in
-                            ('participant_id', 'participant_name', 'provider_timestamp')} |
-                            {'content': row['content'][:6000], 'content_truncated': len(row['content']) > 6000}, relevant)
+                        message = {k: row[k] for k in ('participant_id', 'participant_name', 'provider_timestamp')}
+                        message.update(content=row['content'][:6000], content_truncated=len(row['content']) > 6000)
+                        if persona in PERSONAS:
+                            message['persona'] = persona
+                        generated = await self.workflow.run_details(message, relevant)
                     answer = generated['answer']
                     await self.repo.metric(sid, mid, 'text_generation', generated['generation_ms'])
                     await self.repo.metric(sid, mid, 'text_response_workflow', (time.perf_counter() - start) * 1000)
@@ -154,11 +161,12 @@ class ChatService:
                     if items is None:
                         continue
                     from app.meeting.chat.models import parse_chat
+                    persona = PERSONAS.get(meeting.get('persona'))
+                    chat_names = ({persona.name.casefold()} if persona else
+                                  {self.settings.assistant_name.casefold(), self.settings.meeting_bot_name.casefold()})
                     for index, data in enumerate(items):
                         await self.repo.receive(parse_chat(sid, meeting['bot_id'], data,
-                            f'recovery-{index}', source='recall-recovery'),
-                            {self.settings.assistant_name.casefold(),
-                             self.settings.meeting_bot_name.casefold()})
+                            f'recovery-{index}', source='recall-recovery'), chat_names)
                     await self.store.execute('INSERT OR IGNORE INTO memory VALUES (?,?,?)', (sid, 'chat_reconciled', 'true'))
             except Exception as exc:
                 log.warning('chat_reconciliation_retry', extra={'error_type': type(exc).__name__})

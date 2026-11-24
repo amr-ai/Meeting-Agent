@@ -3,6 +3,7 @@ import json
 import logging
 import time
 
+from app.agent.personas import PERSONAS
 from app.meeting.chat.models import parse_chat
 from app.storage.chat_repository import ChatRepository
 from app.storage.models import Utterance
@@ -90,8 +91,11 @@ class EventProcessor:
                   WHERE meeting_id=? AND participant_id=? AND speaker='Unknown' ''',
                   (current[0]['name'], sid, str(participant['id'])))
         if event == 'participant_events.chat_message':
+            meeting = await self.store.get(sid)
+            persona = PERSONAS.get(meeting.get('persona')) if meeting else None
+            chat_names = {persona.name.casefold()} if persona else self.chat_names
             await ChatRepository(self.store).receive(parse_chat(sid, bot_id, data, row['id'],
-                row.get('received_at')), self.chat_names)
+                row.get('received_at')), chat_names)
         if event in {'transcript.data', 'transcript.partial_data'}:
             item = parse_utterance(sid, bot_id, data, row['id'], event == 'transcript.data')
             if item:

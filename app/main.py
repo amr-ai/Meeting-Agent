@@ -10,13 +10,15 @@ from uuid import uuid4
 import httpx
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.agent.personas import PERSONAS, PersonaKey
 from app.config.settings import ROOT, Settings
 from app.integrations.livekit import LiveKitService
 from app.integrations.recall import RecallClient
+from app.meeting.chat.models import ENDED
 from app.meeting.chat.service import ChatService
 from app.meeting.events import EventProcessor, parse_utterance
 from app.meeting.security import (
@@ -75,6 +77,15 @@ class VisionRequest(BaseModel):
 class JoinRequest(BaseModel):
     meeting_url: str
     consent_confirmed: bool
+    persona: PersonaKey | None = None
+
+
+class DashboardJoinRequest(JoinRequest):
+    persona: PersonaKey
+
+
+class PersonaHandoffRequest(BaseModel):
+    persona: PersonaKey
 
 
 class BridgeRequest(BaseModel):
@@ -155,6 +166,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
     app = FastAPI(title='Meeting Voice Agent', lifespan=lifespan)
     app.state.settings = s
+    app.state.meeting_changes = asyncio.Lock()
+    bridge_template = (ROOT / 'static/bridge/index.html').read_text(encoding='utf-8')
 
     async def authorized(authorization: str = Header(default='')) -> None:
         if not hmac.compare_digest(authorization, 'Bearer ' + s.admin_api_key.get_secret_value()):
@@ -181,30 +194,43 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                    and all(not task.done() for task in app.state.chat.tasks))
         return {'status': 'ok' if healthy and not failed[0]['count'] else 'degraded',
                 'instance_id': instance_id,
+                'dashboard': True,
+                'persona_handoff': True,
                 'protocol_version': 12 if s.screen_enabled else 10,
                 'screen_features': {'capture': s.screen_enabled, 'vision': s.screen_enabled and s.vision_enabled,
                                     'passive': s.screen_enabled and s.vision_enabled and s.vision_passive_enabled},
                 'dead_letter_events': failed[0]['count'], 'monitor_errors': app.state.monitor_errors}
 
-    @app.get('/bridge')
-    async def bridge():
-        return FileResponse(ROOT / 'static/bridge/index.html')
+    @app.get('/bridge', response_class=HTMLResponse)
+    async def bridge(persona: PersonaKey = 'khaled'):
+        profile = PERSONAS[persona]
+        return HTMLResponse(bridge_template.replace('__AVATAR_NAME__.png', profile.avatar_filename)
+                            .replace('__AVATAR_NAME__', profile.name))
 
     @app.post('/api/meetings', dependencies=[Depends(authorized)])
     async def join(body: JoinRequest):
         if not body.consent_confirmed:
             raise HTTPException(400, 'Confirm recording and transcription consent first')
         try:
-            validate_meeting_url(body.meeting_url)
+            meeting_url = validate_meeting_url(body.meeting_url)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         sid = str(uuid4())
-        m = await app.state.store.create(sid, 'meeting', s.session_max_seconds)
+        m = await app.state.store.create(sid, 'meeting', s.session_max_seconds, persona=body.persona,
+                                         meeting_url=meeting_url if body.persona else None)
+        return await dispatch_meeting(m, meeting_url)
+
+    async def dispatch_meeting(m: dict, meeting_url: str) -> dict:
+        sid, persona = m['id'], m['persona']
         try:
             await app.state.lk.ensure(m)
             # A fragment keeps the capability out of access logs and HTTP referrers.
-            url = s.public_base_url.rstrip('/') + '/bridge#' + sign_bridge(sid, s)
-            bot = await app.state.recall.create(body.meeting_url, url)
+            bridge_path = f'/bridge?persona={persona}' if persona else '/bridge'
+            url = s.public_base_url.rstrip('/') + bridge_path + '#' + sign_bridge(sid, s)
+            if persona:
+                bot = await app.state.recall.create(meeting_url, url, bot_name=PERSONAS[persona].name)
+            else:
+                bot = await app.state.recall.create(meeting_url, url)
             await app.state.store.update(sid, 'joining', bot['id'])
         except Exception as exc:
             await app.state.store.update(sid, 'failed')
@@ -216,20 +242,98 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             raise HTTPException(502, 'Meeting creation failed; inspect provider before retrying an ambiguous timeout') from None
         return {'session_id': sid, 'bot_id': bot['id']}
 
+    async def local_dashboard(request: Request) -> None:
+        local_hosts = {'localhost', '127.0.0.1', '::1'}
+        if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
+                or any(key in request.headers for key in ('forwarded', 'x-forwarded-for', 'x-forwarded-host'))):
+            raise HTTPException(404, 'Dashboard is available on this computer')
+        if request.method == 'POST' and (request.headers.get('origin') != str(request.base_url).rstrip('/')
+                or request.headers.get('x-meeting-dashboard') != '1'):
+            raise HTTPException(403, 'Open the local meeting dashboard to send a request')
+
+    @app.get('/dashboard', dependencies=[Depends(local_dashboard)])
+    async def dashboard():
+        return FileResponse(ROOT / 'static/dashboard/index.html')
+
+    async def active_dashboard_sessions() -> list[dict]:
+        return await app.state.store.rows('''SELECT id,persona,status FROM meetings
+            WHERE mode='meeting' AND persona IN ('khaled','mariam','youssef','adam') AND expires>?
+              AND status NOT IN ('left','done','failed','fatal','call_ended')
+            ORDER BY created DESC''', (time.time(),))
+
+    @app.get('/api/dashboard', dependencies=[Depends(local_dashboard)])
+    async def dashboard_state():
+        return {'sessions': await active_dashboard_sessions()}
+
+    @app.post('/api/dashboard/join', dependencies=[Depends(local_dashboard)])
+    async def dashboard_join(body: DashboardJoinRequest):
+        async with app.state.meeting_changes:
+            if any(row['persona'] == body.persona for row in await active_dashboard_sessions()):
+                raise HTTPException(409, 'This persona already has a meeting session')
+            result = await join(body)
+        return {'id': result['session_id'], 'persona': body.persona, 'status': 'joining'}
+
+    @app.post('/api/dashboard/{sid}/leave', dependencies=[Depends(local_dashboard)])
+    async def dashboard_leave(sid: str):
+        m = await meeting(sid)
+        if m.get('persona') not in PERSONAS or m['mode'] != 'meeting':
+            raise HTTPException(404, 'Dashboard meeting not found')
+        return await leave(sid)
+
     @app.get('/api/meetings/{sid}', dependencies=[Depends(authorized)])
     async def status(sid: str):
         return await meeting(sid)
 
     @app.post('/api/meetings/{sid}/leave', dependencies=[Depends(authorized)])
     async def leave(sid: str):
-        m = await meeting(sid)
-        if m['bot_id'] and m['status'] not in {'left', 'done'}:
-            await app.state.recall.leave(m['bot_id'])
-        await app.state.store.update(sid, 'left')
-        app.state.vision.cancel_session(sid)
-        app.state.screens.invalidate(sid)
-        await app.state.lk.cleanup(sid)
+        async with app.state.meeting_changes:
+            await end_meeting(app, await meeting(sid))
         return {'status': 'left'}
+
+    @app.post('/api/meetings/{sid}/handoff', dependencies=[Depends(authorized)])
+    async def handoff(sid: str, body: PersonaHandoffRequest):
+        store = app.state.store
+        async with app.state.meeting_changes:
+            source = await meeting(sid)
+            invitation = await store.invitation(sid)
+            if source['mode'] != 'meeting' or source['persona'] not in PERSONAS or not invitation:
+                raise HTTPException(409, 'Reinvite this persona to enable voice handoffs for this session')
+            if body.persona == source['persona']:
+                raise HTTPException(409, 'This persona is already in the meeting')
+            replacement_id = invitation['replacement_id']
+            if replacement_id:
+                replacement = await meeting(replacement_id)
+                if (replacement['persona'] != body.persona or replacement['status'] in ENDED
+                        or replacement['expires'] <= time.time() or not replacement['bot_id']):
+                    raise HTTPException(409, 'A previous handoff exists. Check the dashboard for its status.')
+            else:
+                remaining = source['expires'] - time.time()
+                if source['status'] in ENDED or remaining <= 0 or not source['bot_id']:
+                    raise HTTPException(409, 'The original meeting session has ended')
+                active = await active_dashboard_sessions()
+                existing = next((row for row in active if row['persona'] == body.persona), None)
+                if existing:
+                    replacement_id = existing['id']
+                    other = await store.invitation(replacement_id)
+                    replacement = await meeting(replacement_id)
+                    if not other or other['url'] != invitation['url'] or not replacement['bot_id']:
+                        raise HTTPException(409, 'This persona already has another meeting session')
+                    await store.execute('UPDATE meeting_invites SET replacement_id=? WHERE meeting_id=?',
+                                        (replacement_id, sid))
+                else:
+                    replacement_id = str(uuid4())
+                    replacement = await store.create(replacement_id, 'meeting', remaining, persona=body.persona,
+                                                     meeting_url=invitation['url'], replaces=sid)
+                    await dispatch_meeting(replacement, invitation['url'])
+
+            departed = source['status'] in ENDED
+            if not departed:
+                try:
+                    await end_meeting(app, source)
+                    departed = True
+                except Exception as exc:
+                    log.warning('handoff_leave_pending', extra={'session_id': sid, 'error_type': type(exc).__name__})
+            return {'replacement_id': replacement_id, 'persona': body.persona, 'departed': departed}
 
     @app.delete('/api/meetings/{sid}', dependencies=[Depends(authorized)])
     async def delete(sid: str):
@@ -434,7 +538,18 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.screens.disconnect(sid, connection)
 
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
+    app.mount('/avatars', StaticFiles(directory=ROOT / 'avatars'), name='avatars')
     return app
+
+
+async def end_meeting(app: FastAPI, meeting: dict) -> None:
+    sid = meeting['id']
+    if meeting['bot_id'] and meeting['status'] not in {'left', 'done'}:
+        await app.state.recall.leave(meeting['bot_id'])
+    await app.state.store.update(sid, 'left')
+    app.state.vision.cancel_session(sid)
+    app.state.screens.invalidate(sid)
+    await app.state.lk.cleanup(sid)
 
 
 def _restart_supervisor(app: FastAPI, s: Settings, task: asyncio.Task) -> None:
@@ -466,6 +581,23 @@ async def supervise(app: FastAPI, s: Settings) -> None:
 
 async def supervise_once(app: FastAPI, s: Settings) -> None:
     store, recall, lk = app.state.store, app.state.recall, app.state.lk
+    handoffs = await store.rows('''SELECT source.id,target.id AS replacement_id FROM meeting_invites AS invite
+        JOIN meetings AS source ON source.id=invite.meeting_id
+        JOIN meetings AS target ON target.id=invite.replacement_id
+        WHERE source.status NOT IN ('left','done','failed','fatal','call_ended')
+          AND target.status NOT IN ('left','done','failed','fatal','call_ended') AND target.bot_id IS NOT NULL
+          AND target.expires>?''', (time.time(),))
+    for row in handoffs:
+        sid = row['id']
+        async with app.state.meeting_changes:
+            try:
+                source = await store.get(sid)
+                replacement = await store.get(row['replacement_id'])
+                if (source and source['status'] not in ENDED and replacement
+                        and replacement['status'] not in ENDED and replacement['expires'] > time.time()):
+                    await end_meeting(app, source)
+            except Exception as exc:
+                log.warning('handoff_leave_retry_failed', extra={'session_id': sid, 'error_type': type(exc).__name__})
     meetings = await store.rows("SELECT * FROM meetings WHERE status != 'failed'")
     for m in meetings:
         sid = m['id']
@@ -481,12 +613,16 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
                     bot = await recall.status(m['bot_id'])
                     changes = bot.get('status_changes', [])
                     status = changes[-1]['code'] if changes else m['status']
-                    await store.update(sid, status)
-                    if status in {'done', 'fatal'}:
-                        await store.update(sid, 'done')
-                        await lk.cleanup(sid)
-                    else:
-                        await lk.ensure(m)
+                    async with app.state.meeting_changes:
+                        current = await store.get(sid)
+                        if not current or current['status'] != m['status']:
+                            continue
+                        if status in {'done', 'fatal'}:
+                            await store.update(sid, 'done')
+                            await lk.cleanup(sid)
+                        else:
+                            await store.update(sid, status)
+                            await lk.ensure(current)
             if m['bot_id']:
                 marker = await store.rows("SELECT text FROM memory WHERE meeting_id=? AND kind='reconciled'", (sid,))
                 if marker:

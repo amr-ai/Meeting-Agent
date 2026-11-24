@@ -1,4 +1,5 @@
 """Join a consenting meeting from one URL, using local .env credentials."""
+import argparse
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import webbrowser
 from contextlib import ExitStack
 from urllib.parse import urlparse
 
@@ -61,17 +63,18 @@ def stop_owned(process: subprocess.Popen) -> None:
             process.kill()
 
 
-def main() -> int:
+def main(*, dashboard: bool = False) -> int:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     settings = Settings()
-    print('Only use meetings whose participants consent to the assistant and transcription.')
-    meeting_url = input('Authorized, consenting Google Meet / Zoom / Teams URL: ').strip()
-    try:
-        validate_meeting_url(meeting_url)
-    except ValueError as exc:
-        print(str(exc))
-        return 1
+    if not dashboard:
+        print('Only use meetings whose participants consent to the assistant and transcription.')
+        meeting_url = input('Authorized, consenting Google Meet / Zoom / Teams URL: ').strip()
+        try:
+            validate_meeting_url(meeting_url)
+        except ValueError as exc:
+            print(str(exc))
+            return 1
     public = urlparse(settings.public_base_url)
     if public.scheme != 'https' or not public.hostname or public.path not in {'', '/'}:
         print('Set PUBLIC_BASE_URL to your ngrok HTTPS origin in .env first.')
@@ -108,6 +111,8 @@ def main() -> int:
             instance_id = runtime_health.get('instance_id')
             if not instance_id or runtime_health.get('protocol_version', 0) < (12 if settings.screen_enabled else 10):
                 raise RuntimeError('An older API is still running. Close the previous launcher, then run Start-Meeting-Tunnel.cmd again.')
+            if dashboard and not (runtime_health.get('dashboard') and runtime_health.get('persona_handoff')):
+                raise RuntimeError('Restart the existing meeting services to load the latest dashboard features.')
             public_health, _ = read_health(client, settings.public_base_url)
             if public_health is None:
                 print('Starting public audio tunnel...', flush=True)
@@ -120,6 +125,16 @@ def main() -> int:
             if public_health.get('instance_id') != instance_id:
                 raise RuntimeError(f'The public tunnel reaches a different API. Point it to port {api_port} '
                                    'and run Start-Meeting-Tunnel.cmd again.')
+            if dashboard:
+                dashboard_url = f'http://127.0.0.1:{api_port}/dashboard'
+                print(f'Meeting dashboard: {dashboard_url}', flush=True)
+                print('Keep this window open while using the meeting dashboard.', flush=True)
+                try:
+                    webbrowser.open(dashboard_url, new=2)
+                except (webbrowser.Error, OSError):
+                    print('Open the dashboard address above in your browser.', flush=True)
+                while True:
+                    time.sleep(1)
             runtime_screen = runtime_health.get('screen_features')
             if runtime_screen is not None:
                 screen_message = ('available on request; voice input runs independently' if runtime_screen.get('capture') and runtime_screen.get('vision') else
@@ -181,7 +196,7 @@ def main() -> int:
                 time.sleep(.5)
         except KeyboardInterrupt:
             cleanup = True
-            print('\nLeaving the meeting...', flush=True)
+            print('\nStopping the dashboard...' if dashboard else '\nLeaving the meeting...', flush=True)
         except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             print(f'Meeting startup or monitoring failed ({code}). Check data/meeting-*.log and the server logs.')
@@ -208,4 +223,6 @@ def main() -> int:
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dashboard', action='store_true', help='Open the meeting dashboard')
+    raise SystemExit(main(dashboard=parser.parse_args().dashboard))

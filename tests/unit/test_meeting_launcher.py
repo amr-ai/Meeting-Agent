@@ -156,6 +156,25 @@ def test_failed_join_does_not_create_duplicate_bot(monkeypatch, settings, tmp_pa
     assert len(joins) == 1
 
 
+def test_dashboard_mode_opens_local_page_without_sending_a_join(monkeypatch, settings, tmp_path):
+    def handler(request):
+        assert request.method == 'GET' and request.url.path == '/health'
+        return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12,
+                                         'instance_id': 'test-api', 'dashboard': True, 'persona_handoff': True})
+
+    entries = configure(monkeypatch, settings, tmp_path, handler)
+    opened = []
+    monkeypatch.setattr(webbrowser, 'open', lambda url, *, new: opened.append((url, new)))
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(meeting_tunnel.time, 'sleep', stop)
+    assert meeting_tunnel.main(dashboard=True) == 0
+    assert entries == []
+    assert opened == [('http://127.0.0.1:8000/dashboard', 2)]
+
+
 @pytest.mark.parametrize('local_id, public_id, error', [
     (None, 'test-api', 'An older API is still running'),
     ('test-api', 'another-api', 'The public tunnel reaches a different API'),

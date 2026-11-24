@@ -12,7 +12,7 @@ a LiveKit project, Recall.ai and ngrok.
 1. Run `Start-Meeting-Tunnel.cmd`. On first use it creates `.env` and prompts you to fill in credentials.
 2. Configure Google, LiveKit, Recall and ngrok in `.env`, then run the command again.
    Dependencies are installed automatically on the first configured run.
-3. Paste the meeting link when prompted.
+3. In the dashboard, paste the meeting link, select a teammate and send the join request.
 
 Keep the command window open while using the assistant.
 
@@ -38,17 +38,22 @@ Supported links: canonical Google Meet links, Zoom `/j/<meeting-id>` links (incl
 organization recording/chat policies still apply. Provider support is not a guarantee
 that a particular organization's meeting will admit the bot.
 
-### Command-line meeting launcher
+### Meeting dashboard
 
-1. Run `Start-Meeting-Tunnel.cmd` and paste the Google Meet, Zoom or Teams URL so Khaled can request to join.
-2. Admit Khaled if the meeting asks. Participants must consent to the assistant and transcription.
-3. Call **Khaled / خالد** to start talking to him. He keeps listening for follow-up
-   questions from the activated caller across pauses. Ask him to be quiet to return
+1. Run `Start-Meeting-Tunnel.cmd` to open the local Meeting Desk in your browser.
+2. Paste the meeting link, select a teammate and send the join request. Sending confirms participants' consent.
+   Admit the teammate if the meeting asks. Their portrait is displayed in their camera tile.
+3. Call the invited teammate by name to start talking. They keep listening for follow-up
+   questions from the activated caller across pauses. Ask them to be quiet to return
    to listening-only mode; call his name again when needed.
-4. Press **Ctrl+C** in the meeting window to leave.
+4. Use **Leave** on the teammate's card to remove them.
 
-The window displays conversation, participant names, tool activity and available
-latency diagnostics. Examples:
+To hand off by voice, ask the current teammate to leave and name the replacement, for example
+“يا خالد اطلع وهات مريم”. The replacement requests entry to the same link and the first teammate
+leaves once the request has been sent. The host may still need to admit the replacement.
+
+The dashboard displays each teammate's meeting status. For conversation and tool activity
+in the terminal, run `.venv\Scripts\python.exe -m scripts.meeting_tunnel`. Examples:
 
 - “يا خالد، ابحث عن الموضوع ده وابعت النتيجة في الشات.”
 - “What did we decide earlier?”
@@ -90,7 +95,8 @@ This saves received text, not a guarantee that ASR recognized every spoken word.
 
 ### Voice personas
 
-Every new voice runtime starts as **Khaled (Iapetus)**. The other roles are
+Dashboard invitations keep the selected name and voice for the meeting. The command-line
+flow starts as **Khaled (Iapetus)** and supports switching by voice. The other roles are
 **Mariam (Kore)**, an involved client in a role-play; **Youssef (Charon)**, a practical
 project manager; and **Adam (Puck)**, an analytical technical lead. They share the
 meeting context and tools but have distinct Egyptian Arabic conversational styles.
@@ -114,8 +120,8 @@ Requested voices `Nika` and `Koda` were not in the installed Gemini Live catalog
 the user approved `Kore` and `Charon` instead. No silent substitutions are made.
 Reference: [Google Live voice documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-language-voice).
 Persona definitions: `app/agent/personas.py`; switch guard: `app/agent/persona_switch.py`.
-Spoken replies are archived with the active persona's name. The existing independent
-automatic text-chat responder remains Khaled; spoken persona switching controls voice.
+Spoken replies are archived with the active persona's name. The automatic chat responder
+uses the invited persona for dashboard sessions and Khaled for command-line sessions.
 
 ### Runtime
 

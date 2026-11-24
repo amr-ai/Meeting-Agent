@@ -6,6 +6,7 @@ import time
 import httpx
 from pydantic import SecretStr
 
+from app.agent.personas import PERSONAS
 from app.meeting.chat.models import ENDED, split_message
 from app.storage.chat_repository import ChatRepository
 
@@ -29,7 +30,8 @@ class ChatSender:
             if isinstance(value, SecretStr) and len(value.get_secret_value()) >= 8 and value.get_secret_value() in message:
                 raise ValueError('Outgoing message contains configured credentials; no message was sent')
         parts = split_message(message)
-        rows = await self.repo.outgoing(sid, meeting['bot_id'], self.settings.meeting_bot_name,
+        persona = PERSONAS.get(meeting.get('persona'))
+        rows = await self.repo.outgoing(sid, meeting['bot_id'], persona.name if persona else self.settings.meeting_bot_name,
                                         parts, key, reply_to)
         for row in rows:
             await self.deliver(row['id'])

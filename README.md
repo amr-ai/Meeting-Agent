@@ -1,27 +1,29 @@
 # Meeting Voice Agent
 
-Khaled is a realtime AI assistant for Google Meet, Zoom, Microsoft Teams and browser voice conversations.
+Khaled is a realtime AI assistant for Google Meet, Zoom and Microsoft Teams.
 He speaks Arabic and English, answers questions, searches the web, uses meeting
 chat and understands shared screens when asked.
 
 ## Quick start (Windows)
 
-Requirements: Python 3.11+ (3.13 recommended), Google Gemini API access and a
-LiveKit project. Meeting platforms additionally need Recall.ai and ngrok.
+Requirements: Python 3.11+ (3.13 recommended), Google Gemini API access,
+a LiveKit project, Recall.ai and ngrok.
 
-1. Run `Run-Agent.cmd`. On first use it creates `.env` and prompts you to fill in credentials.
-2. Configure Google and LiveKit values in `.env`, then run the command again.
+1. Run `Start-Meeting-Tunnel.cmd`. On first use it creates `.env` and prompts you to fill in credentials.
+2. Configure Google, LiveKit, Recall and ngrok in `.env`, then run the command again.
    Dependencies are installed automatically on the first configured run.
-3. Open **http://localhost:8000**, start a conversation and allow microphone access.
-   Headphones are recommended.
+3. In the dashboard, paste the meeting link, select a teammate and send the join request.
 
 Keep the command window open while using the assistant.
 
 ## Configuration
 
+Optional project, human profile, and consented meeting storage is documented in
+[Supabase setup](docs/SUPABASE.md).
+
 Use [.env.example](.env.example) for available settings. Keep your real `.env` local.
 
-- **Browser voice:** `GOOGLE_API_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`.
+- **Voice:** `GOOGLE_API_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`.
   The launcher generates `ADMIN_API_KEY` and `BRIDGE_SIGNING_SECRET` on first setup.
 - **Meeting platforms:** `RECALL_API_KEY`, `RECALL_WEBHOOK_SECRET`, `RECALL_REGION`,
   `NGROK_AUTHTOKEN` and `PUBLIC_BASE_URL` (your ngrok HTTPS origin).
@@ -39,17 +41,22 @@ Supported links: canonical Google Meet links, Zoom `/j/<meeting-id>` links (incl
 organization recording/chat policies still apply. Provider support is not a guarantee
 that a particular organization's meeting will admit the bot.
 
-### Command-line meeting launcher
+### Meeting dashboard
 
-1. Run `Join-Meeting.cmd` and paste the Google Meet, Zoom or Teams URL.
-2. Admit Khaled if the meeting asks. Participants must consent to the assistant and transcription.
-3. Call **Khaled / خالد** to start talking to him. He keeps listening for follow-up
-   questions from the activated caller across pauses. Ask him to be quiet to return
+1. Run `Start-Meeting-Tunnel.cmd` to open the local Meeting Desk in your browser.
+2. Paste the meeting link, select a teammate and send the join request. Sending confirms participants' consent.
+   Admit the teammate if the meeting asks. Their portrait is displayed in their camera tile.
+3. Call the invited teammate by name to start talking. They keep listening for follow-up
+   questions from the activated caller across pauses. Ask them to be quiet to return
    to listening-only mode; call his name again when needed.
-4. Press **Ctrl+C** in the meeting window to leave.
+4. Use **Leave** on the teammate's card to remove them.
 
-The window displays conversation, participant names, tool activity and available
-latency diagnostics. Examples:
+To hand off by voice, ask the current teammate to leave and name the replacement, for example
+“يا خالد اطلع وهات مريم”. The replacement requests entry to the same link and the first teammate
+leaves once the request has been sent. The host may still need to admit the replacement.
+
+The dashboard displays each teammate's meeting status. For conversation and tool activity
+in the terminal, run `.venv\Scripts\python.exe -m scripts.meeting_tunnel`. Examples:
 
 - “يا خالد، ابحث عن الموضوع ده وابعت النتيجة في الشات.”
 - “What did we decide earlier?”
@@ -91,7 +98,8 @@ This saves received text, not a guarantee that ASR recognized every spoken word.
 
 ### Voice personas
 
-Every new voice runtime starts as **Khaled (Iapetus)**. The other roles are
+Dashboard invitations keep the selected name and voice for the meeting. The command-line
+flow starts as **Khaled (Iapetus)** and supports switching by voice. The other roles are
 **Mariam (Kore)**, an involved client in a role-play; **Youssef (Charon)**, a practical
 project manager; and **Adam (Puck)**, an analytical technical lead. They share the
 meeting context and tools but have distinct Egyptian Arabic conversational styles.
@@ -115,15 +123,14 @@ Requested voices `Nika` and `Koda` were not in the installed Gemini Live catalog
 the user approved `Kore` and `Charon` instead. No silent substitutions are made.
 Reference: [Google Live voice documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-language-voice).
 Persona definitions: `app/agent/personas.py`; switch guard: `app/agent/persona_switch.py`.
-Spoken replies are archived with the active persona's name. The existing independent
-automatic text-chat responder remains Khaled; spoken persona switching controls voice.
+Spoken replies are archived with the active persona's name. The automatic chat responder
+uses the invited persona for dashboard sessions and Khaled for command-line sessions.
 
 ### Runtime
 
 ```mermaid
 flowchart LR
     Meet[Google Meet / Zoom / Teams] <--> Recall[Recall bot / media bridge]
-    Browser[Browser voice page] <--> LiveKit
     Recall <--> LiveKit
     LiveKit <--> Worker[Python voice worker]
     Worker <--> Gemini[Gemini Live]
@@ -147,7 +154,7 @@ the audio stream.
 - `app/memory/` and `app/storage/` — context, transcripts and SQLite.
 - `app/main.py` — FastAPI endpoints and background services.
 - `prompts/` — conversational persona and local/meeting policies.
-- `static/` — voice page and Recall browser bridge.
+- `static/` — Recall browser bridge.
 - `scripts/` — launchers and diagnostics; `tests/` — regression tests.
 
 ## Logs and troubleshooting
@@ -155,7 +162,7 @@ the audio stream.
 Runtime files are under `data/`: `meeting-services.log`, `meeting-tunnel.log`,
 `latency-*.jsonl` and per-session transcripts in `transcripts/`.
 
-- **No sound:** check microphone permission, browser playback and service logs.
+- **No sound:** check the meeting audio settings and service logs.
 - **No meeting response:** call Khaled by name and check that input audio reaches the worker.
 - **Screen unavailable:** confirm both screen switches, active sharing and fresh frames.
 - **Connection interrupted:** recovery retries automatically; inspect logs if it persists.

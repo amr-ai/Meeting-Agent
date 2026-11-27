@@ -34,14 +34,14 @@ class RecallClient:
             return response.json() if response.content else {}
         raise RuntimeError('Recall request exhausted retries')
 
-    async def create(self, meeting_url: str, bridge_url: str) -> dict:
+    async def create(self, meeting_url: str, bridge_url: str, *, bot_name: str | None = None) -> dict:
         s = self.settings
         if not s.recall_api_key.get_secret_value() or not s.recall_webhook_secret.get_secret_value():
             raise ValueError('Recall API key and workspace webhook secret are required')
         if urlparse(s.public_base_url).scheme != 'https':
             raise ValueError('Meeting mode requires a public HTTPS base URL')
         payload = {
-            'meeting_url': validate_meeting_url(meeting_url), 'bot_name': s.meeting_bot_name,
+            'meeting_url': validate_meeting_url(meeting_url), 'bot_name': bot_name or s.meeting_bot_name,
             'output_media': {'camera': {'kind': 'webpage', 'config': {'url': bridge_url}}},
             'variant': {'google_meet': 'web_4_core', 'zoom': 'web_4_core',
                         'microsoft_teams': 'web_4_core'},

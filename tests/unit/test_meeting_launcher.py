@@ -1,4 +1,5 @@
 import json
+import webbrowser
 
 import httpx
 import pytest
@@ -48,7 +49,7 @@ def test_monitor_retries_connection_loss_without_leaving_or_rejoining(monkeypatc
         nonlocal polls
         calls.append(request)
         if request.url.path == '/health':
-            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12})
+            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12, 'instance_id': 'test-api'})
         if request.url.path == '/api/meetings':
             return httpx.Response(200, json={'session_id': 'session-test'})
         if request.url.path.endswith('/leave'):
@@ -75,7 +76,7 @@ def test_ctrl_c_during_monitor_failure_still_leaves(monkeypatch, settings, tmp_p
 
     def handler(request):
         if request.url.path == '/health':
-            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12})
+            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12, 'instance_id': 'test-api'})
         if request.url.path == '/api/meetings':
             return httpx.Response(200, json={'session_id': 'session-test'})
         if request.url.path.endswith('/leave'):
@@ -108,6 +109,11 @@ def configure(monkeypatch, settings, tmp_path, handler):
     client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(meeting_tunnel.httpx, 'Client', lambda **kwargs: client)
     monkeypatch.setattr(meeting_tunnel.time, 'sleep', lambda _: None)
+
+    def unexpected_browser_open(*args, **kwargs):
+        pytest.fail('The meeting launcher opened a browser tab')
+
+    monkeypatch.setattr(webbrowser, 'open', unexpected_browser_open)
     return entries
 
 
@@ -117,10 +123,11 @@ def test_only_url_required_and_meeting_leaves_on_completion(monkeypatch, setting
     def handler(request):
         calls.append(request)
         if request.url.path == '/health':
-            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 10,
+            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 10, 'instance_id': 'test-api',
                 'screen_features': {'capture': False, 'vision': False}})
         if request.method == 'POST' and request.url.path == '/api/meetings':
-            assert json.loads(request.content)['consent_confirmed'] is True
+            assert json.loads(request.content) == {
+                'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True}
             return httpx.Response(200, json={'session_id': 'session-test', 'bot_id': 'bot-test'})
         if request.url.path.endswith('/leave'):
             return httpx.Response(200, json={'status': 'left'})
@@ -140,10 +147,45 @@ def test_failed_join_does_not_create_duplicate_bot(monkeypatch, settings, tmp_pa
 
     def handler(request):
         if request.url.path == '/health':
-            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 10})
+            return httpx.Response(200, json={'status': 'ok', 'protocol_version': 10, 'instance_id': 'test-api'})
         joins.append(request)
         return httpx.Response(503, json={'detail': 'ambiguous creation failure'})
 
     configure(monkeypatch, settings, tmp_path, handler)
     assert meeting_tunnel.main() == 1
     assert len(joins) == 1
+
+
+def test_dashboard_mode_opens_local_page_without_sending_a_join(monkeypatch, settings, tmp_path):
+    def handler(request):
+        assert request.method == 'GET' and request.url.path == '/health'
+        return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12,
+                                         'instance_id': 'test-api', 'dashboard': True, 'persona_handoff': True})
+
+    entries = configure(monkeypatch, settings, tmp_path, handler)
+    opened = []
+    monkeypatch.setattr(webbrowser, 'open', lambda url, *, new: opened.append((url, new)))
+
+    def stop(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(meeting_tunnel.time, 'sleep', stop)
+    assert meeting_tunnel.main(dashboard=True) == 0
+    assert entries == []
+    assert opened == [('http://127.0.0.1:8000/dashboard', 2)]
+
+
+@pytest.mark.parametrize('local_id, public_id, error', [
+    (None, 'test-api', 'An older API is still running'),
+    ('test-api', 'another-api', 'The public tunnel reaches a different API'),
+])
+def test_launcher_blocks_join_on_stale_or_mismatched_api(monkeypatch, settings, tmp_path, capsys,
+                                                       local_id, public_id, error):
+    def handler(request):
+        assert request.method == 'GET' and request.url.path == '/health'
+        instance_id = local_id if request.url.host == httpx.URL(settings.api_base_url).host else public_id
+        return httpx.Response(200, json={'status': 'ok', 'protocol_version': 12, 'instance_id': instance_id})
+
+    configure(monkeypatch, settings, tmp_path, handler)
+    assert meeting_tunnel.main() == 1
+    assert error in capsys.readouterr().out

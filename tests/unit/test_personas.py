@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from app.agent.gating import ResponseGate
@@ -77,6 +78,30 @@ async def test_stale_or_unrelated_tool_evidence_rejected():
     a.turns.last_input_at -= 60
     assert not (await controller.run('mariam', a.turns.last_input_text, True))['switched']
     a.native_tool_model.change_persona.assert_not_awaited()
+
+
+async def test_fixed_persona_hands_off_an_authorized_spoken_followup(settings):
+    a, controller = caller('يا خالد اسمعني')
+    text = 'طب اطلع و هات مريم'
+    assert a.gate.transcript(text) and not a.gate.is_stop_request(text)
+    a.turns.last_input_text = text
+    a.fixed_persona = True
+    a.settings = settings
+    a.sid = 'source-session'
+    path = f'{settings.api_base_url}/api/meetings/{a.sid}/handoff'
+    response = httpx.Response(200, json={'departed': True}, request=httpx.Request('POST', path))
+    a.http = SimpleNamespace(post=AsyncMock(return_value=response))
+
+    assert not (await controller.run('adam', text, True))['switched']
+    assert not (await controller.run('mariam', text, False))['switched']
+    result = await controller.run('mariam', text, True)
+    assert result['handoff_requested'] and result['replacement'] == 'Mariam'
+    a.http.post.assert_awaited_once()
+    assert a.http.post.await_args.args == (path,)
+    assert a.http.post.await_args.kwargs['json'] == {'persona': 'mariam'}
+    assert a.persona.key == 'khaled'
+    a.native_tool_model.change_persona.assert_not_awaited()
+    assert not (await controller.run('mariam', text, True))['switched']
 
 
 async def test_failure_keeps_original_identity_and_wake():

@@ -1,15 +1,11 @@
 import {AudioConnection} from '../media.js';
-import {VoiceOrb} from '../orb.js';
-const slot = 'meeting-voice-bridge-session';
+const slot = `meeting-voice-bridge-session${location.search || ''}`;
 let token = location.hash.slice(1);
 try { token ||= sessionStorage.getItem(slot) || ''; if (token) sessionStorage.setItem(slot, token); } catch {}
-history.replaceState(null, '', location.pathname);
-let orb;
-try { orb = new VoiceOrb(); } catch { /* The page still works without visual analysis. */ }
+history.replaceState(null, '', location.pathname + (location.search || ''));
 const setState = state => document.body.dataset.state = state;
 const status = text => document.querySelector('#status').textContent = text;
-const connection = new AudioConnection(token, status, {measureLatency:true,
-  onTrack:(kind, track) => orb?.watch(kind, track), onSessionToken:value => {
+const connection = new AudioConnection(token, status, {measureLatency:true, onSessionToken:value => {
   try { sessionStorage.setItem(slot, value); } catch {}
 }});
 if (!token) { status('Missing bridge session'); setState('error'); }

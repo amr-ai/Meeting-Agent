@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
   "livekit-agents==1.8.11", "livekit-plugins-google==1.8.11", "livekit-api==1.2.2",
   "fastapi==0.162.0", "uvicorn==0.54.0", "pydantic==2.14.3",
-  "pydantic-settings==2.16.2", "aiosqlite==0.22.1", "httpx==0.28.1",
+  "pydantic-settings==2.16.2", "aiosqlite==0.22.1", "asyncpg==0.32.0", "httpx==0.28.1",
   "langgraph==1.2.20", "PyJWT==2.15.1", "aiofiles==25.1.0", "google-genai==3.0.0"
 ]
 

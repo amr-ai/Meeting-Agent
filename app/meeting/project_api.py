@@ -125,6 +125,26 @@ async def database_request():
         raise HTTPException(503, 'Project database is temporarily unavailable') from None
 
 
+def resolve_project_resource(resources, resource_type, resource_key=None):
+    matches = [item for item in resources if item['type'] == resource_type
+               and (resource_key is None or item['key'] == resource_key)]
+    if len(matches) > 1:
+        return {'status': 'ambiguous', 'choices': [
+            {'key': item['key'], 'label': item['label']} for item in matches]}
+    return {'status': 'ok', 'resource': matches[0]} if matches else {'status': 'not_found'}
+
+
+def resolve_named_project(matches):
+    matches = [project for project in matches if project['exact']] or matches
+    if not matches:
+        return {'status': 'not_found'}
+    if len(matches) > 1:
+        return {'status': 'ambiguous', 'choices': [
+            {'name': project['name'], 'description': project['description'][:160]}
+            for project in matches[:5]], 'more_matches': len(matches) > 5}
+    return {'status': 'ok', 'project': {key: matches[0][key] for key in ('name', 'description', 'links')}}
+
+
 def register_project_routes(app, local_dashboard, authorized):
     dashboard = APIRouter(prefix='/api/dashboard', dependencies=[Depends(local_dashboard)])
     worker = APIRouter(prefix='/api/meetings/{sid}', dependencies=[Depends(authorized)])
@@ -226,12 +246,7 @@ def register_project_routes(app, local_dashboard, authorized):
     async def resolve_resource(sid: UUID, resource_type: ResourceType,
                                resource_key: str | None = Query(default=None, max_length=64)):
         resources = (await project_resources(sid))['resources']
-        matches = [item for item in resources if item['type'] == resource_type
-                   and (resource_key is None or item['key'] == resource_key)]
-        if len(matches) > 1:
-            return {'status': 'ambiguous', 'choices': [
-                {'key': item['key'], 'label': item['label']} for item in matches]}
-        return {'status': 'ok', 'resource': matches[0]} if matches else {'status': 'not_found'}
+        return resolve_project_resource(resources, resource_type, resource_key)
 
     @worker.get('/project/profiles')
     async def project_profiles(sid: UUID, query: str = Query(default='', max_length=120),

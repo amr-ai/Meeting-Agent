@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     supabase_db_dsn: SecretStr = SecretStr('')
     supabase_owner_id: UUID | None = None
     supabase_retention_days: int = Field(default=30, ge=0, le=36500)
+    browser_mcp_enabled: bool = False
+    browser_headless: bool = True
     bridge_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     session_max_seconds: int = Field(default=7200, ge=600, le=14400)
     event_queue_size: int = Field(default=256, ge=1)

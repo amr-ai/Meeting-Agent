@@ -159,6 +159,11 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.chat_tools = ChatToolsWorkflow(app.state.store, app.state.chat.sender)
             app.state.screen_workflow = ScreenWorkflow(app.state.screens, app.state.vision, s)
             app.state.archive_repository = None
+            app.state.browser_sessions = None
+            if s.browser_mcp_enabled:
+                from app.browser.service import BrowserSessions
+
+                app.state.browser_sessions = BrowserSessions(headless=s.browser_headless)
             archive_sync = None
             if s.supabase_persistence_enabled:
                 repository = PostgresRepository(s.supabase_db_dsn.get_secret_value(), s.supabase_owner_id)
@@ -180,6 +185,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await app.state.vision.close()
                 await app.state.screens.close()
                 await app.state.speech_archive.close()
+                if app.state.browser_sessions is not None:
+                    await app.state.browser_sessions.close()
                 if archive_sync:
                     await archive_sync.close()
                     await app.state.archive_repository.close()
@@ -765,3 +772,6 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
             log.error('meeting_supervision_failed', extra={'session_id': sid,
                                                          'error_type': type(exc).__name__})
     await store.purge(s.retention_days)
+    browsers = getattr(app.state, 'browser_sessions', None)
+    if browsers is not None and s.supabase_owner_id is not None:
+        await browsers.reap(store, s.supabase_owner_id)

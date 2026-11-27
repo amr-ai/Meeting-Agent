@@ -67,9 +67,29 @@ class ChatRepository:
                                      (item['metadata']['artifact_event_id'], item['id']))
         if echoes:
             await self.store.execute("UPDATE meeting_chat_messages SET delivery_status='observed' WHERE id=?", (echoes[0]['id'],))
+        if self.store.history.enabled:
+            if echoes:
+                async with self.store.transaction() as db:
+                    await self.archive_outgoing(db, item['meeting_id'], echoes[0]['id'])
+            elif not self_message:
+                await self.store.archive_event(item['meeting_id'], 'chat_message', item['id'], {
+                    'source': item['source'], 'direction': 'incoming', 'participant_id': item['participant_id'],
+                    'speaker': item['participant_name'], 'content': item['content'],
+                }, item['event_time'], inbound=True)
         await self.metric(item['meeting_id'], item['id'], 'persistence', (time.perf_counter() - start) * 1000)
         await self.metric(item['meeting_id'], item['id'], 'provider_timestamp_to_reception',
                           (item['received_at'] - item['event_time']) * 1000)
+
+    async def archive_outgoing(self, db, sid, mid):
+        async with db.execute('''SELECT participant_name,content,event_time
+                FROM meeting_chat_messages WHERE id=? AND meeting_id=? AND direction='outgoing'
+                AND delivery_status IN ('accepted','observed')''', (mid, sid)) as cursor:
+            row = await cursor.fetchone()
+        if row:
+            await self.store.history.record(db, sid, 'chat_message', mid, {
+                'source': 'agent-chat', 'direction': 'outgoing',
+                'speaker': row['participant_name'], 'content': row['content'],
+            }, row['event_time'])
 
     async def history(self, sid, query='', participant='', since=None, until=None, limit=20):
         clauses, args = ['meeting_id=?'], [sid]

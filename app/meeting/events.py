@@ -6,6 +6,7 @@ import time
 from app.agent.personas import PERSONAS
 from app.meeting.chat.models import parse_chat
 from app.storage.chat_repository import ChatRepository
+from app.storage.history import absolute_time
 from app.storage.models import Utterance
 from app.storage.sqlite import Store
 
@@ -22,12 +23,16 @@ def parse_utterance(sid: str, bot_id: str, data: dict, eid: str,
     end = words[-1].get('end_timestamp')
     if 'relative' not in start:
         raise ValueError('Transcript lacks relative start time')
+    metadata = {'language_code': data.get('language_code')}
+    observed = absolute_time(start)
+    if observed is not None:
+        metadata['absolute_time'] = observed
     return Utterance(meeting_id=sid, bot_id=bot_id,
         participant_id=str(participant['id']) if participant.get('id') is not None else 'unresolved',
         speaker=participant.get('name') or 'Unknown',
         text=' '.join(w['text'] for w in words), start=start['relative'],
         end=end.get('relative') if end else None, source=source, final=final,
-        provider_event_id=eid, metadata={'language_code': data.get('language_code')})
+        provider_event_id=eid, metadata=metadata)
 
 
 class EventProcessor:
@@ -90,6 +95,14 @@ class EventProcessor:
                 await self.store.execute('''UPDATE conversation SET speaker=?
                   WHERE meeting_id=? AND participant_id=? AND speaker='Unknown' ''',
                   (current[0]['name'], sid, str(participant['id'])))
+            if self.store.history.enabled and event in {
+                'participant_events.join', 'participant_events.leave', 'participant_events.update',
+            }:
+                action = event.split('.')[-1]
+                await self.store.archive_event(sid, 'participant', f'{action}:{pid}:{stamp}:{row["id"]}', {
+                    'event': action, 'participant_id': pid,
+                    'speaker': current[0]['name'] if current else 'Unknown', 'source': 'recall-live',
+                }, absolute_time(data.get('timestamp')), inbound=True)
         if event == 'participant_events.chat_message':
             meeting = await self.store.get(sid)
             persona = PERSONAS.get(meeting.get('persona')) if meeting else None

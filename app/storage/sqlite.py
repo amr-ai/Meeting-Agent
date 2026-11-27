@@ -8,16 +8,18 @@ from uuid import UUID
 import aiosqlite
 
 from app.storage.chat_repository import CHAT_SCHEMA
+from app.storage.history import ARCHIVE_ID, ARCHIVE_OWNER, ARCHIVE_PROJECT, Enrollment, HistoryQueue
 from app.storage.models import Utterance
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, archive_enabled: bool = False, archive_secrets: tuple[str, ...] = ()):
         self.path = path
         self.lock = asyncio.Lock()
         self.speech_dirty: set[str] = set()
         self.speech_deleted: set[str] = set()
         self.speech_file_lock = asyncio.Lock()
+        self.history = HistoryQueue(archive_enabled, archive_secrets)
 
     async def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +79,7 @@ class Store:
             columns = {row[1] for row in await cursor.fetchall()}
         if 'persona' not in columns:
             await self.db.execute('ALTER TABLE meetings ADD COLUMN persona TEXT')
+        await self.history.open(self.db, columns)
         await self.db.commit()
 
     async def close(self) -> None:
@@ -111,15 +114,18 @@ class Store:
                 return [dict(row) for row in await cursor.fetchall()]
 
     async def create(self, sid: str, mode: str, lifetime: float, *, persona: str | None = None,
-                     meeting_url: str | None = None, replaces: str | None = None) -> dict:
+                     meeting_url: str | None = None, replaces: str | None = None,
+                     enrollment: Enrollment | None = None, save_invite: bool = True) -> dict:
         created = time.time()
         async with self.transaction() as db:
             await db.execute('INSERT INTO meetings (id,mode,status,created,expires,persona) VALUES (?,?,?,?,?,?)',
                              (sid, mode, 'starting', created, created + lifetime, persona))
-            if meeting_url is not None:
+            if meeting_url is not None and save_invite:
                 await db.execute('INSERT INTO meeting_invites (meeting_id,url) VALUES (?,?)', (sid, meeting_url))
             if replaces is not None:
                 await db.execute('UPDATE meeting_invites SET replacement_id=? WHERE meeting_id=?', (sid, replaces))
+            if self.history.enabled and mode == 'meeting' and meeting_url and (enrollment or replaces):
+                await self.history.enroll(db, sid, meeting_url, enrollment, replaces, created)
         return await self.get(sid)
 
     async def invitation(self, sid: str) -> dict | None:
@@ -128,11 +134,55 @@ class Store:
 
     async def get(self, sid: str) -> dict | None:
         rows = await self.rows('SELECT * FROM meetings WHERE id=?', (sid,))
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        rows[0].pop('archive', None)
+        return rows[0]
+
+    async def archive_info(self, sid: str) -> dict | None:
+        if not self.history.available:
+            return None
+        async with self.lock:
+            return await self.history.session(self.db, sid)
+
+    async def archive_group(self, owner_id: str, meeting_id: str) -> list[dict]:
+        if not self.history.available:
+            return []
+        async with self.lock:
+            return [dict(row) for row in await self.history.group(self.db, owner_id, meeting_id)]
+
+    async def project_is_referenced(self, owner_id: str, project_id: str) -> bool:
+        rows = await self.rows(f'''SELECT 1 FROM meetings WHERE archive IS NOT NULL
+            AND {ARCHIVE_OWNER}=? AND {ARCHIVE_PROJECT}=?
+            AND status NOT IN ('left','done','failed','fatal','call_ended') LIMIT 1''',
+            (owner_id, project_id))
+        if rows:
+            return True
+        return bool(await self.rows('''SELECT 1 FROM archive_outbox WHERE owner_id=? AND operation='meeting'
+            AND json_extract(payload,'$.project_id')=? LIMIT 1''', (owner_id, project_id)))
+
+    async def delete_archive(self, owner_id: str, meeting_id: str, *, remote: bool = True) -> None:
+        async with self.transaction() as db:
+            if remote:
+                await self.history.delete(db, owner_id, meeting_id)
+            await db.execute(f'''DELETE FROM meetings WHERE archive IS NOT NULL
+                AND {ARCHIVE_ID}=? AND {ARCHIVE_OWNER}=?''', (meeting_id, owner_id))
+
+    async def archive_event(self, sid, data_type, key, payload, occurred_at=None, *, inbound=False):
+        if self.history.enabled:
+            async with self.transaction() as db:
+                await self.history.record(db, sid, data_type, key, payload, occurred_at, inbound=inbound)
 
     async def update(self, sid: str, status: str, bot_id: str | None = None) -> None:
-        await self.execute('UPDATE meetings SET status=?,bot_id=COALESCE(?,bot_id) WHERE id=?',
-                           (status, bot_id, sid))
+        sql = 'UPDATE meetings SET status=?,bot_id=COALESCE(?,bot_id) WHERE id=?'
+        if not self.history.enabled:
+            await self.execute(sql, (status, bot_id, sid))
+            return
+        async with self.transaction() as db:
+            cursor = await db.execute(sql + ' AND (status<>? OR (? IS NOT NULL AND bot_id IS NOT ?))',
+                                      (status, bot_id, sid, status, bot_id, bot_id))
+            if cursor.rowcount:
+                await self.history.on_status(db, sid, status, time.time())
 
     async def ingest(self, eid: str, sid: str, payload: dict) -> None:
         await self.execute('INSERT OR IGNORE INTO events(id,meeting_id,payload,received_at) VALUES (?,?,?,?)',
@@ -140,15 +190,29 @@ class Store:
 
     async def upsert_utterance(self, item: Utterance) -> None:
         # A late partial may never overwrite a final; post-meeting data wins over live finals.
-        await self.execute('''INSERT INTO utterances SELECT ?,?,?,?,?,?
+        sql = '''INSERT INTO utterances SELECT ?,?,?,?,?,?
         WHERE NOT EXISTS (SELECT 1 FROM memory WHERE meeting_id=? AND kind='reconciled')
         ON CONFLICT(meeting_id,participant_id,start) DO UPDATE SET
           final=excluded.final,source=excluded.source,payload=excluded.payload
         WHERE (excluded.final > utterances.final) OR
           (excluded.final = utterances.final AND
-           (utterances.source != 'recall-final' OR excluded.source = 'recall-final'))''',
-            (item.meeting_id, item.participant_id, item.start, int(item.final),
-             item.source, item.model_dump_json(), item.meeting_id))
+           (utterances.source != 'recall-final' OR excluded.source = 'recall-final'))'''
+        args = (item.meeting_id, item.participant_id, item.start, int(item.final),
+                item.source, item.model_dump_json(), item.meeting_id)
+        if self.history.enabled and item.final and item.source == 'recall-live':
+            async with self.transaction() as db:
+                cursor = await db.execute(sql, args)
+                if cursor.rowcount:
+                    key = f'recall:{item.participant_id}:{item.start}'
+                    observed = item.metadata.get('absolute_time')
+                    payload = self.history.utterance_event(item)
+                    await self.history.record(db, item.meeting_id, 'transcript', key, payload, observed,
+                                              inbound=True, relative=item.start)
+                    if item.text.casefold().startswith('decision:'):
+                        await self.history.record(db, item.meeting_id, 'decision', key, payload, observed,
+                                                  inbound=True, relative=item.start)
+        else:
+            await self.execute(sql, args)
         self.speech_dirty.add(item.meeting_id)
 
     async def transcript(self, sid: str) -> list[dict]:
@@ -171,10 +235,21 @@ class Store:
                                speaker: str = 'Unknown', participant_id: str | None = None,
                                source: str = 'gemini-live', interrupted: bool = False,
                                created: float | None = None) -> None:
-        await self.execute('''INSERT OR IGNORE INTO conversation
+        sql = '''INSERT OR IGNORE INTO conversation
           (meeting_id,event_key,role,speaker,participant_id,text,source,interrupted,created)
-          VALUES (?,?,?,?,?,?,?,?,?)''', (sid, event_key, role, speaker, participant_id,
-          text, source, int(interrupted), created if created is not None else time.time()))
+          VALUES (?,?,?,?,?,?,?,?,?)'''
+        observed = created if created is not None else time.time()
+        args = (sid, event_key, role, speaker, participant_id, text, source, int(interrupted), observed)
+        if self.history.enabled and role == 'assistant' and source == 'agent-playout':
+            async with self.transaction() as db:
+                cursor = await db.execute(sql, args)
+                if cursor.rowcount:
+                    await self.history.record(db, sid, 'transcript', f'agent:{event_key}', {
+                        'origin': 'agent', 'role': role, 'source': source, 'speaker': speaker,
+                        'text': text, 'interrupted': interrupted,
+                    }, observed)
+        else:
+            await self.execute(sql, args)
         if role in {'user', 'assistant'}:
             self.speech_dirty.add(sid)
 
@@ -193,18 +268,13 @@ class Store:
 
     async def reconcile(self, sid: str, items: list[Utterance]) -> None:
         # Replace segmentation atomically: final resources can split live utterances differently.
-        async with self.lock:
-            try:
-                await self.db.execute('BEGIN IMMEDIATE')
-                await self.db.execute('DELETE FROM utterances WHERE meeting_id=?', (sid,))
-                await self.db.executemany('INSERT INTO utterances VALUES (?,?,?,?,?,?)', [
-                    (sid, u.participant_id, u.start, 1, 'recall-final', u.model_dump_json()) for u in items])
-                await self.db.execute('INSERT OR IGNORE INTO memory VALUES (?,?,?)',
-                                      (sid, 'reconciled', 'true'))
-                await self.db.commit()
-            except BaseException:
-                await self.db.rollback()
-                raise
+        async with self.transaction() as db:
+            await db.execute('DELETE FROM utterances WHERE meeting_id=?', (sid,))
+            await db.executemany('INSERT INTO utterances VALUES (?,?,?,?,?,?)', [
+                (sid, u.participant_id, u.start, 1, 'recall-final', u.model_dump_json()) for u in items])
+            await db.execute('INSERT OR IGNORE INTO memory VALUES (?,?,?)', (sid, 'reconciled', 'true'))
+            if self.history.enabled:
+                await self.history.reconcile(db, sid, items)
         self.speech_dirty.add(sid)
 
     async def purge(self, retention_days: int) -> None:

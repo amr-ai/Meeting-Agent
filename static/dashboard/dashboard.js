@@ -1,3 +1,5 @@
+import {ProjectCatalog} from './catalog.js';
+
 const roster = [
   {id: 'khaled', name: 'Khaled', role: 'AI meeting assistant'},
   {id: 'mariam', name: 'Mariam', role: 'Client representative'},
@@ -74,20 +76,23 @@ function render() {
   connection.lastChild.textContent = ready ? ' Service ready' : ' Service unavailable';
 }
 
-async function request(path, body) {
-  const options = body === undefined ? {} : {
-    method: 'POST',
+async function request(path, body, method = body === undefined ? 'GET' : 'POST') {
+  const options = method === 'GET' ? {} : {
+    method,
     headers: {'Content-Type': 'application/json', 'X-Meeting-Dashboard': '1'},
     body: JSON.stringify(body),
   };
   const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) {
-    const message = typeof data.detail === 'string' ? data.detail : 'Check the meeting link and try again.';
+    const message = typeof data.detail === 'string' ? data.detail :
+      data.detail?.[0]?.msg ?? 'Check the form and try again.';
     throw new Error(message);
   }
   return data;
 }
+
+let catalog;
 
 async function refresh() {
   if (refreshing || joining || leaving.size) return;
@@ -95,6 +100,10 @@ async function refresh() {
   try {
     const data = await request('/api/dashboard');
     sessions = new Map(data.sessions.map(session => [session.persona, session]));
+    if (data.projects_enabled && !catalog) {
+      catalog = new ProjectCatalog(request);
+      void catalog.load();
+    }
     ready = true;
   } catch {
     ready = false;
@@ -116,8 +125,10 @@ form.addEventListener('submit', async event => {
       meeting_url: document.querySelector('#meeting-url').value.trim(),
       consent_confirmed: true,
       persona: persona.id,
+      ...catalog?.joinOptions(),
     });
     sessions.set(persona.id, session);
+    catalog?.resetConsent();
     notify(`${persona.name}'s join request was sent.`);
   } catch (error) {
     notify(error.message, true);

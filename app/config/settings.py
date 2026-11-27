@@ -1,14 +1,15 @@
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ROOT / '.env', extra='ignore')
+    model_config = SettingsConfigDict(env_file=ROOT / '.env', extra='ignore', hide_input_in_errors=True)
     admin_api_key: SecretStr = Field(min_length=32)
     bridge_signing_secret: SecretStr = Field(min_length=32)
     livekit_url: str
@@ -58,6 +59,10 @@ class Settings(BaseSettings):
     database_path: Path = ROOT / 'data/meetings.sqlite3'
     latency_path: Path = ROOT / 'data/latency.jsonl'
     retention_days: int = Field(default=30, ge=1)
+    supabase_persistence_enabled: bool = False
+    supabase_db_dsn: SecretStr = SecretStr('')
+    supabase_owner_id: UUID | None = None
+    supabase_retention_days: int = Field(default=30, ge=0, le=36500)
     bridge_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     session_max_seconds: int = Field(default=7200, ge=600, le=14400)
     event_queue_size: int = Field(default=256, ge=1)
@@ -88,6 +93,18 @@ class Settings(BaseSettings):
     chat_participant_per_minute: int = Field(default=3, ge=1, le=10)
     chat_send_per_minute: int = Field(default=20, ge=1, le=60)
     chat_send_interval_seconds: float = Field(default=1, ge=0, le=10)
+
+    @model_validator(mode='after')
+    def persistence_configuration(self):
+        if self.supabase_persistence_enabled and (not self.supabase_owner_id
+                or not self.supabase_db_dsn.get_secret_value()):
+            raise ValueError('Set SUPABASE_OWNER_ID and SUPABASE_DB_DSN to enable persistent storage')
+        return self
+
+    @field_validator('supabase_owner_id', mode='before')
+    @classmethod
+    def optional_owner(cls, value):
+        return value or None
 
     @field_validator('vision_model')
     @classmethod

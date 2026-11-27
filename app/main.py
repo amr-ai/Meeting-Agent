@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
@@ -21,6 +21,7 @@ from app.integrations.recall import RecallClient
 from app.meeting.chat.models import ENDED
 from app.meeting.chat.service import ChatService
 from app.meeting.events import EventProcessor, parse_utterance
+from app.meeting.project_api import database_request, register_project_routes
 from app.meeting.security import (
     sign_bridge,
     validate_meeting_url,
@@ -35,6 +36,8 @@ from app.screen.receiver import Screens
 from app.screen.vision import Vision
 from app.screen.workflow import ScreenWorkflow
 from app.storage.chat_repository import ChatRepository
+from app.storage.history import ArchiveConflict, Enrollment, absolute_time
+from app.storage.postgres import ArchiveSync, PostgresRepository
 from app.storage.sqlite import Store
 from app.workflows.chat_tools import ChatToolsWorkflow
 
@@ -78,6 +81,8 @@ class JoinRequest(BaseModel):
     meeting_url: str
     consent_confirmed: bool
     persona: PersonaKey | None = None
+    project_id: UUID | None = None
+    persist_meeting: bool = False
 
 
 class DashboardJoinRequest(JoinRequest):
@@ -121,7 +126,13 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         configure_logging()
-        app.state.store = Store(s.database_path)
+        secrets = tuple(getattr(s, field).get_secret_value() for field in (
+            'admin_api_key', 'bridge_signing_secret', 'livekit_api_secret', 'google_api_key',
+            'recall_api_key', 'recall_webhook_secret', 'recall_legacy_webhook_secret',
+            'ngrok_authtoken', 'tavily_api_key', 'supabase_db_dsn',
+        )) if s.supabase_persistence_enabled else ()
+        app.state.store = Store(s.database_path, archive_enabled=s.supabase_persistence_enabled,
+                                archive_secrets=secrets)
         await app.state.store.open()
         app.state.screens = Screens(app.state.store, s)
         await app.state.screens.start()
@@ -147,6 +158,14 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             # on every voice chat-tool and screen call before any work started.
             app.state.chat_tools = ChatToolsWorkflow(app.state.store, app.state.chat.sender)
             app.state.screen_workflow = ScreenWorkflow(app.state.screens, app.state.vision, s)
+            app.state.archive_repository = None
+            archive_sync = None
+            if s.supabase_persistence_enabled:
+                repository = PostgresRepository(s.supabase_db_dsn.get_secret_value(), s.supabase_owner_id)
+                await repository.open()
+                app.state.archive_repository = repository
+                archive_sync = ArchiveSync(app.state.store, repository)
+                archive_sync.start()
             monitor = asyncio.create_task(supervise(app, s), name='meeting-supervisor')
             app.state.monitor = monitor
             monitor.add_done_callback(lambda task: _restart_supervisor(app, s, task))
@@ -161,6 +180,9 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await app.state.vision.close()
                 await app.state.screens.close()
                 await app.state.speech_archive.close()
+                if archive_sync:
+                    await archive_sync.close()
+                    await app.state.archive_repository.close()
                 await app.state.lk.close()
                 await app.state.store.close()
 
@@ -209,16 +231,40 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
     @app.post('/api/meetings', dependencies=[Depends(authorized)])
     async def join(body: JoinRequest):
+        if app.state.archive_repository:
+            async with app.state.meeting_changes:
+                return await join_meeting(body)
+        return await join_meeting(body)
+
+    async def join_meeting(body: JoinRequest):
         if not body.consent_confirmed:
             raise HTTPException(400, 'Confirm recording and transcription consent first')
         try:
             meeting_url = validate_meeting_url(body.meeting_url)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+        store, repo = app.state.store, app.state.archive_repository
+        enrollment = None
+        if not repo and (body.project_id or body.persist_meeting):
+            raise HTTPException(409, 'Project database is disabled')
+        if repo:
+            if body.project_id:
+                async with database_request():
+                    if not await repo.project(body.project_id):
+                        raise HTTPException(404, 'Project not found')
+            enrollment = Enrollment(repo.owner_id, body.project_id, body.persist_meeting,
+                                    s.supabase_retention_days)
         sid = str(uuid4())
-        m = await app.state.store.create(sid, 'meeting', s.session_max_seconds, persona=body.persona,
-                                         meeting_url=meeting_url if body.persona else None)
-        return await dispatch_meeting(m, meeting_url)
+        try:
+            m = await store.create(sid, 'meeting', s.session_max_seconds, persona=body.persona,
+                meeting_url=meeting_url if body.persona or enrollment else None,
+                enrollment=enrollment, save_invite=body.persona is not None)
+        except ArchiveConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        result = await dispatch_meeting(m, meeting_url)
+        if enrollment:
+            result['meeting_id'] = (await store.archive_info(sid))['id']
+        return result
 
     async def dispatch_meeting(m: dict, meeting_url: str) -> dict:
         sid, persona = m['id'], m['persona']
@@ -247,7 +293,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
                 or any(key in request.headers for key in ('forwarded', 'x-forwarded-for', 'x-forwarded-host'))):
             raise HTTPException(404, 'Dashboard is available on this computer')
-        if request.method == 'POST' and (request.headers.get('origin') != str(request.base_url).rstrip('/')
+        if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and (
+                request.headers.get('origin') != str(request.base_url).rstrip('/')
                 or request.headers.get('x-meeting-dashboard') != '1'):
             raise HTTPException(403, 'Open the local meeting dashboard to send a request')
 
@@ -263,15 +310,21 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
     @app.get('/api/dashboard', dependencies=[Depends(local_dashboard)])
     async def dashboard_state():
-        return {'sessions': await active_dashboard_sessions()}
+        result = {'sessions': await active_dashboard_sessions()}
+        if s.supabase_persistence_enabled:
+            result['projects_enabled'] = True
+        return result
 
     @app.post('/api/dashboard/join', dependencies=[Depends(local_dashboard)])
     async def dashboard_join(body: DashboardJoinRequest):
         async with app.state.meeting_changes:
             if any(row['persona'] == body.persona for row in await active_dashboard_sessions()):
                 raise HTTPException(409, 'This persona already has a meeting session')
-            result = await join(body)
-        return {'id': result['session_id'], 'persona': body.persona, 'status': 'joining'}
+            result = await join_meeting(body)
+        session = {'id': result['session_id'], 'persona': body.persona, 'status': 'joining'}
+        if 'meeting_id' in result:
+            session['meeting_id'] = result['meeting_id']
+        return session
 
     @app.post('/api/dashboard/{sid}/leave', dependencies=[Depends(local_dashboard)])
     async def dashboard_leave(sid: str):
@@ -318,6 +371,11 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                     replacement = await meeting(replacement_id)
                     if not other or other['url'] != invitation['url'] or not replacement['bot_id']:
                         raise HTTPException(409, 'This persona already has another meeting session')
+                    if app.state.archive_repository:
+                        current_scope = await store.archive_info(sid)
+                        target_scope = await store.archive_info(replacement_id)
+                        if current_scope and (not target_scope or current_scope['id'] != target_scope['id']):
+                            raise HTTPException(409, 'The replacement belongs to a different meeting data scope')
                     await store.execute('UPDATE meeting_invites SET replacement_id=? WHERE meeting_id=?',
                                         (replacement_id, sid))
                 else:
@@ -337,14 +395,49 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
     @app.delete('/api/meetings/{sid}', dependencies=[Depends(authorized)])
     async def delete(sid: str):
-        m = await meeting(sid)
-        if m['status'] not in {'left', 'done', 'failed'}:
-            raise HTTPException(409, 'Leave the meeting before deleting stored data')
+        store = app.state.store
+        async with app.state.meeting_changes:
+            m = await meeting(sid)
+            if m['status'] not in {'left', 'done', 'failed'}:
+                raise HTTPException(409, 'Leave the meeting before deleting stored data')
+            archive = await store.archive_info(sid)
+            if archive:
+                owner_id = archive['owner_id']
+                if s.supabase_owner_id and owner_id != str(s.supabase_owner_id):
+                    raise HTTPException(404, 'Meeting not found')
+                return await delete_canonical(owner_id, archive['id'], remote=archive['consented'])
+            await cleanup_session(sid)
+            await store.execute('DELETE FROM meetings WHERE id=?', (sid,))
+            return {'deleted': True}
+
+    async def cleanup_session(sid: str):
         app.state.vision.cancel_session(sid, forget=True)
         app.state.screens.invalidate(sid)
         await app.state.store.cleanup_journals(sid)
-        await app.state.store.execute('DELETE FROM meetings WHERE id=?', (sid,))
-        return {'deleted': True}
+
+    async def delete_canonical(owner_id, meeting_id, *, remote):
+        store = app.state.store
+        group = await store.archive_group(owner_id, meeting_id)
+        if any(row['status'] not in ENDED for row in group):
+            raise HTTPException(409, 'Leave all sessions in this meeting before deleting stored data')
+        for row in group:
+            await cleanup_session(row['id'])
+        await store.delete_archive(owner_id, meeting_id, remote=remote)
+        return {'deleted': True, 'persistent_delete_pending': remote}
+
+    @app.delete('/api/meeting-history/{meeting_id}', dependencies=[Depends(authorized)])
+    async def delete_persistent_meeting(meeting_id: UUID):
+        repo = app.state.archive_repository
+        if not repo:
+            raise HTTPException(404, 'Project database is disabled')
+        owner_id = str(repo.owner_id)
+        async with app.state.meeting_changes:
+            group = await app.state.store.archive_group(owner_id, str(meeting_id))
+            if not group:
+                async with database_request():
+                    if not await repo.meeting_exists(meeting_id):
+                        raise HTTPException(404, 'Meeting not found')
+            return await delete_canonical(owner_id, str(meeting_id), remote=True)
 
     @app.get('/api/meetings/{sid}/transcript', dependencies=[Depends(authorized)])
     async def transcript(sid: str):
@@ -383,8 +476,12 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
     @app.post('/api/meetings/{sid}/chat/tools', dependencies=[Depends(authorized)])
     async def chat_tool(sid: str, body: ChatToolRequest):
         await meeting(sid)
-        return await app.state.chat_tools.run(body.operation, body.model_dump(exclude={'operation'}, exclude_none=True),
-                                              authorized=True, sid=sid)
+        result = await app.state.chat_tools.run(body.operation,
+            body.model_dump(exclude={'operation'}, exclude_none=True), authorized=True, sid=sid)
+        if s.supabase_persistence_enabled:
+            await app.state.store.archive_event(sid, 'tool_call', f'{body.operation}:{body.idempotency_key or uuid4()}',
+                                               {'operation': body.operation, 'source': 'chat-tools'})
+        return result
 
     @app.get('/api/meetings/{sid}/chat/jobs', dependencies=[Depends(authorized)])
     async def chat_jobs(sid: str):
@@ -530,6 +627,18 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 if wrapper.get('bot', {}).get('id') != current['bot_id']:
                     raise ValueError('Screen bot does not match session')
                 app.state.screens.ingest(sid, connection, payload)
+                if s.supabase_persistence_enabled and payload.get('event') in {
+                    'participant_events.screenshare_on', 'participant_events.screenshare_off',
+                }:
+                    data = wrapper['data']
+                    participant = data.get('participant') or {}
+                    stamp = data.get('timestamp') or {}
+                    event = payload['event'].split('.')[-1]
+                    await app.state.store.archive_event(sid, 'screen_sharing_event',
+                        f"{event}:{participant.get('id')}:{stamp.get('relative')}",
+                        {'event': event, 'participant_id': str(participant.get('id', '')),
+                         'speaker': participant.get('name', ''), 'source': 'recall-video'},
+                        absolute_time(stamp), inbound=True)
         except WebSocketDisconnect:
             pass
         except (ValueError, TypeError, AttributeError):
@@ -537,6 +646,7 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         finally:
             app.state.screens.disconnect(sid, connection)
 
+    register_project_routes(app, local_dashboard, authorized)
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
     app.mount('/avatars', StaticFiles(directory=ROOT / 'avatars'), name='avatars')
     return app

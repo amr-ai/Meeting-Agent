@@ -18,6 +18,9 @@ Keep the command window open while using the assistant.
 
 ## Configuration
 
+Optional project, human profile, and consented meeting storage is documented in
+[Supabase setup](docs/SUPABASE.md).
+
 Use [.env.example](.env.example) for available settings. Keep your real `.env` local.
 
 - **Voice:** `GOOGLE_API_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`.

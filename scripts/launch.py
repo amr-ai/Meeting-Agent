@@ -11,7 +11,6 @@ import time
 import urllib.error
 import urllib.request
 import venv
-import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -96,8 +95,9 @@ def supervise(children, commands, flags):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Set up and run the meeting voice agent')
-    parser.add_argument('--check', action='store_true', help='Check configuration without installing or starting')
-    parser.add_argument('--no-browser', action='store_true', help='Start services for the meeting launcher')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Check configuration without installing or starting')
+    mode.add_argument('--setup-only', action='store_true', help='Prepare the Python environment for the meeting launcher')
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         print('Python 3.11 or newer is required. Python 3.13 is recommended.')
@@ -120,12 +120,12 @@ def main() -> int:
     missing = missing_credentials(values)
     if missing:
         print('Fill in these settings in .env: ' + ', '.join(missing))
-        print('Then double-click Run-Agent.cmd again. Recall and Tavily keys are optional for local voice.')
+        print('Then double-click Start-Meeting-Tunnel.cmd again.')
         if not args.check and os.name == 'nt':
             subprocess.Popen(['notepad.exe', str(env_file)])
         return 2
     if args.check:
-        print('Python and local voice credential fields are configured (provider access is not tested).')
+        print('Python and the API and voice worker credential fields are configured.')
         return 0
 
     environment = ROOT / '.venv'
@@ -142,6 +142,8 @@ def main() -> int:
         subprocess.run([str(executable), '-m', 'pip', 'install', '--no-deps', '-e', '.'], check=True)
         subprocess.run([str(executable), '-m', 'pip', 'check'], check=True)
         marker.write_text(fingerprint)
+    if args.setup_only:
+        return 0
 
     try:
         api_port = urlsplit(values.get('API_BASE_URL', 'http://localhost:8000')).port or 80
@@ -149,7 +151,7 @@ def main() -> int:
         print('Set API_BASE_URL to a valid local API URL in .env.')
         return 2
     api_origin = f'http://127.0.0.1:{api_port}'
-    # Check the exact listening address before launching to avoid opening an unrelated server.
+    # Check the exact listening address before launching the API.
     with socket.socket() as probe:
         try:
             probe.bind(('127.0.0.1', api_port))
@@ -189,10 +191,6 @@ def main() -> int:
         else:
             print('API startup timed out. Check the messages above.')
             return 1
-        if not args.no_browser:
-            webbrowser.open(api_origin)
-            print('Click Start conversation on the voice page and allow microphone access.', flush=True)
-        print('For meetings, configure Recall and public HTTPS as described in README.md.', flush=True)
         supervise(children, commands, flags)
     except KeyboardInterrupt:
         print('\nStopping services...')

@@ -6,6 +6,7 @@ import time
 import httpx
 from pydantic import SecretStr
 
+from app.agent.personas import PERSONAS
 from app.meeting.chat.models import ENDED, split_message
 from app.storage.chat_repository import ChatRepository
 
@@ -29,7 +30,8 @@ class ChatSender:
             if isinstance(value, SecretStr) and len(value.get_secret_value()) >= 8 and value.get_secret_value() in message:
                 raise ValueError('Outgoing message contains configured credentials; no message was sent')
         parts = split_message(message)
-        rows = await self.repo.outgoing(sid, meeting['bot_id'], self.settings.meeting_bot_name,
+        persona = PERSONAS.get(meeting.get('persona'))
+        rows = await self.repo.outgoing(sid, meeting['bot_id'], persona.name if persona else self.settings.meeting_bot_name,
                                         parts, key, reply_to)
         for row in rows:
             await self.deliver(row['id'])
@@ -108,9 +110,16 @@ class ChatSender:
                 raise
             except Exception as exc:
                 status, error = 'unknown', type(exc).__name__
-            await self.store.execute('''UPDATE meeting_chat_messages SET
+            sql = '''UPDATE meeting_chat_messages SET
               delivery_status=CASE WHEN delivery_status='observed' THEN 'observed' ELSE ? END,
-              next_attempt=?,error=? WHERE id=?''', (status, time.time() + retry_delay, error, mid))
+              next_attempt=?,error=? WHERE id=?'''
+            args = (status, time.time() + retry_delay, error, mid)
+            if self.store.history.enabled and status == 'accepted':
+                async with self.store.transaction() as db:
+                    await db.execute(sql, args)
+                    await self.repo.archive_outgoing(db, sid, mid)
+            else:
+                await self.store.execute(sql, args)
             await self.repo.metric(sid, mid, 'provider_send', (time.perf_counter() - start) * 1000)
             if status == 'accepted' and row['reply_to_message_id']:
                 incoming = await self.store.rows('SELECT * FROM meeting_chat_messages WHERE id=? AND meeting_id=?',

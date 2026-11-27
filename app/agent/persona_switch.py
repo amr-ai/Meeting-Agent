@@ -1,6 +1,9 @@
 """One serialized identity transaction; ordinary audio never awaits this controller."""
 import asyncio
+import re
 import time
+
+import httpx
 
 from app.agent.gating import normalize
 from app.agent.personas import PERSONAS, supported_voice
@@ -39,12 +42,20 @@ class PersonaSwitch:
         persona = PERSONAS[target]
         if target == a.persona.key:
             return {'switched': False, 'active_persona': a.persona.name, 'reason': 'Already active'}
+        fixed = getattr(a, 'fixed_persona', False)
+        if fixed:
+            words = set(re.findall(r'\w+', text))
+            names = {normalize(name.strip()) for name in persona.names.split(',')}
+            if words.isdisjoint(names) or any(char in text for char in '"“”«»'):
+                return {'switched': False, 'reason': 'Name the replacement in the current handoff request'}
         if not supported_voice(persona.voice):
             return {'switched': False, 'reason': f'Voice {persona.voice} is not supported; no substitution made'}
         async with self.lock:
             self.used_inputs.add(key)
             if len(self.used_inputs) > 64:
                 self.used_inputs = {key}
+            if fixed:
+                return await self.handoff(target, epoch)
             started = time.monotonic()
             previous = a.persona
             previous_instructions = a.instructions_for(previous.key)
@@ -93,3 +104,22 @@ class PersonaSwitch:
                         'reason': 'Voice transition failed; previous identity retained. Do not claim success.'}
             finally:
                 a.persona_switching = False
+
+    async def handoff(self, target: str, epoch: int) -> dict:
+        a = self.agent
+        settings = a.settings
+        stop_serial = a.gate.stop_serial
+        a.turns.tool_started()
+        try:
+            response = await a.http.post(settings.api_base_url.rstrip('/') + f'/api/meetings/{a.sid}/handoff',
+                headers={'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()},
+                json={'persona': target}, timeout=60)
+            response.raise_for_status()
+            result = response.json()
+            return {'switched': True, 'handoff_requested': True, 'replacement': PERSONAS[target].name,
+                    'departed': result['departed']}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            a.telemetry.emit('persona_handoff_unconfirmed', target=target, error_type=type(exc).__name__)
+            if stop_serial == a.gate.stop_serial:
+                a.turns.tool_completed(epoch)
+            return {'switched': False, 'reason': 'The replacement could not be confirmed. Do not retry automatically.'}

@@ -35,6 +35,7 @@ class _LiveKit:
 
 def _app(store, recall):
     return SimpleNamespace(state=SimpleNamespace(store=store, recall=recall, lk=_LiveKit(),
+                                                 meeting_changes=asyncio.Lock(),
                                                  monitor_errors=0, empty_finals=set()))
 
 
@@ -93,6 +94,7 @@ async def test_missing_final_transcript_is_still_a_noop(tmp_path, settings):
 
     await _one_supervisor_cycle(_app(store, recall), settings)
 
+    assert recall.calls == 1
     rows = await store.rows('SELECT COUNT(*) AS count FROM utterances WHERE meeting_id=?', (sid,))
     assert rows[0]['count'] == 1
     assert not await store.rows(

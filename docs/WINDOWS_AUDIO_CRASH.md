@@ -31,5 +31,5 @@ assertion dialogs. Passing the check is evidence for this bounded mitigation,
 not proof of one-hour stability or resolution of the separate response timeouts.
 
 If the dialog is already open, choose Abort, stop the old launcher with Ctrl+C,
-then run the updated Run-Agent.cmd. Restarting is necessary: an already running
+then run `Start-Meeting-Tunnel.cmd`. Restarting is necessary: an already running
 worker cannot acquire the startup mitigation by reloading the browser page.

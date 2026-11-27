@@ -30,7 +30,8 @@ class LiveKitService:
                     return
             await self.client.agent_dispatch.create_dispatch(api.CreateAgentDispatchRequest(
                 room=room_name(sid), agent_name=self.settings.agent_name,
-                metadata=json.dumps({'session_id': sid, 'mode': meeting['mode']})))
+                metadata=json.dumps({'session_id': sid, 'mode': meeting['mode'],
+                                     'persona': meeting.get('persona')})))
 
     def token(self, sid: str) -> str:
         return (api.AccessToken(self.settings.livekit_api_key,

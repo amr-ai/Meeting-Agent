@@ -1,8 +1,8 @@
 """Immutable identities shared by voice prompts, wake names and transcript attribution."""
 from dataclasses import dataclass
-from typing import get_args
+from typing import Literal, get_args
 
-from livekit.plugins.google.realtime.api_proto import Voice
+PersonaKey = Literal['khaled', 'mariam', 'youssef', 'adam']
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,10 @@ class Persona:
     names: str
     role: str
     character: str
+
+    @property
+    def avatar_filename(self) -> str:
+        return 'Yousef.png' if self.key == 'youssef' else f'{self.name}.png'
 
 
 PERSONAS = {
@@ -47,9 +51,23 @@ PERSONAS = {
 }
 
 
-def persona_instructions(key: str) -> str:
+def persona_instructions(key: str, *, fixed: bool = False) -> str:
     persona = PERSONAS[key]
     roster = '; '.join(f'{p.name}: {p.role}' for p in PERSONAS.values())
+    identity_policy = ('''Keep your name and voice for this meeting. For an explicit CURRENT request to leave
+and bring a named teammate into the same call, call switch_persona with that teammate as the target.
+For example, «طب اطلع وهات مريم» is a handoff request for Mariam from the current teammate.
+Copy the entire actual utterance into request_text. Never call on a quotation, negation,
+casual mention or on speech from earlier context. This operation invites a separate participant.
+If the handoff fails, remain in the meeting and explain that the replacement could not be confirmed.'''
+                       if fixed else '''For an explicit CURRENT spoken request to change persona, call switch_persona.
+Resolve the request semantically from the conversation, not a required command phrase.
+Set user_requested=true only for an actual request, never a quotation, negation,
+hypothetical, casual name mention, transcript reference or your own recommendation.
+Copy the current caller's actual request into request_text. Wait for the tool result;
+never pretend a switch succeeded or imitate a different voice yourself.
+After success continue the existing topic from your new professional perspective;
+no repeated introduction, history reset or request to repeat the discussion.''')
     return f'''
 ## Active identity (authoritative for this turn)
 You are {persona.name}. Your role is: {persona.role}.
@@ -65,18 +83,13 @@ never forced. No stage directions or repetitive catchphrases. Short answers for
 simple questions; explain when needed. Respect interruptions and disagreements.
 Only you speak. Never fabricate a dialogue between personas. Recommendations are
 not switches. The user decides, and you continue normally if they decline.
-For an explicit CURRENT spoken request to change persona, call switch_persona.
-Resolve the request semantically from the conversation, not a required command phrase.
-Set user_requested=true only for an actual request, never a quotation, negation,
-hypothetical, casual name mention, transcript reference or your own recommendation.
-Copy the current caller's actual request into request_text. Wait for the tool result;
-never pretend a switch succeeded or imitate a different voice yourself.
-After success continue the existing topic from your new professional perspective;
-no repeated introduction, history reset or request to repeat the discussion.
+{identity_policy}
 Your active wake names are: {persona.names}.
 '''
 
 
 def supported_voice(voice: str) -> bool:
     # Explicitly verified against the installed, pinned Google integration catalogue.
+    from livekit.plugins.google.realtime.api_proto import Voice
+
     return voice in get_args(Voice)

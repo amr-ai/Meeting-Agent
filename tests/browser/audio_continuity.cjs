@@ -123,10 +123,13 @@ test('renewed scoped bridge token survives reload without staying in URL', async
   const source = fs.readFileSync('static/bridge/bridge.js','utf8').replace(/^import .*;\r?\n/gm,'');
   for (const hash of ['#initial','']) {
     const location = {hash,pathname:'/bridge'};
+    const body = {dataset:{}};
     vm.runInNewContext(source, {AudioConnection,location,
       sessionStorage:{getItem:key=>stored.get(key),setItem:(key,value)=>stored.set(key,value)},
-      history:{replaceState:()=>{location.hash='';}},document:{querySelector:()=>({})},window:{addEventListener:()=>{}}});
+      history:{replaceState:()=>{location.hash='';}},document:{body,querySelector:()=>({})},window:{addEventListener:()=>{}}});
+    await Promise.resolve();
     assert.equal(location.hash,'');
+    assert.equal(body.dataset.state,'connected');
   }
   assert.deepEqual(tokens,['initial','renewed']);
 });

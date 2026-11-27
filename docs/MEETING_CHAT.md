@@ -6,7 +6,7 @@ room or Live audio session and never announces messages aloud.
 
 ## Start
 
-Stop the old launcher and start `Join-Meeting.cmd` again. Existing bots do not gain
+Stop the old launcher and start `Start-Meeting-Tunnel.cmd` again. Existing bots do not gain
 new event subscriptions retroactively. The launcher checks API protocol 6 to avoid
 silently using an older API. No provider keys need re-entry; Google text chat uses
 GOOGLE_API_KEY from the existing `.env`.

@@ -9,6 +9,10 @@ from app.config.settings import Settings
 from app.meeting.security import sign_video, validate_meeting_url, verify_bridge
 
 
+class RecallInsufficientCreditsError(Exception):
+    """Recall rejected bot creation because the credit balance was too low."""
+
+
 class RecallClient:
     def __init__(self, client: httpx.AsyncClient, settings: Settings):
         self.client, self.settings = client, settings
@@ -73,7 +77,12 @@ class RecallClient:
                 'url': websocket_origin + f'/ws/recall-video/{sid}/?token=' + sign_video(sid, s),
                 'events': ['video_separate_h264.data', 'participant_events.screenshare_on',
                            'participant_events.screenshare_off', 'participant_events.leave']})
-        return await self.request('POST', '/bot/', payload)
+        try:
+            return await self.request('POST', '/bot/', payload)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 402:
+                raise RecallInsufficientCreditsError from exc
+            raise
 
     async def leave(self, bot_id: str) -> None:
         await self.request('POST', f'/bot/{bot_id}/leave_call/')

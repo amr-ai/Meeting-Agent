@@ -29,8 +29,9 @@ class PersonaSwitch:
             if turns.last_input_final:
                 break
             await asyncio.sleep(.05)
-        text = ' '.join(normalize(turns.last_input_text).split()).strip(' .!؟?،')
-        evidence = ' '.join(normalize(request_text).split()).strip(' .!؟?،')
+        utterance = normalize(turns.last_input_text)
+        text = re.findall(r'\w+', utterance)
+        evidence = re.findall(r'\w+', normalize(request_text))
         if (not evidence or evidence != text or not turns.last_input_final
                 or turns.input_id != input_id or a.gate.epoch != epoch
                 or turns.last_input_epoch != epoch or time.monotonic() - turns.last_input_at > 45
@@ -44,9 +45,10 @@ class PersonaSwitch:
             return {'switched': False, 'active_persona': a.persona.name, 'reason': 'Already active'}
         fixed = getattr(a, 'fixed_persona', False)
         if fixed:
-            words = set(re.findall(r'\w+', text))
             names = {normalize(name.strip()) for name in persona.names.split(',')}
-            if words.isdisjoint(names) or any(char in text for char in '"“”«»'):
+            arabic_names = {name for name in names if re.fullmatch(r'[\u0600-\u06ff]+', name)}
+            names.update(prefix + name for name in arabic_names for prefix in ('ب', 'ل', 'و'))
+            if names.isdisjoint(text) or any(char in utterance for char in '"“”«»'):
                 return {'switched': False, 'reason': 'Name the replacement in the current handoff request'}
         if not supported_voice(persona.voice):
             return {'switched': False, 'reason': f'Voice {persona.voice} is not supported; no substitution made'}
@@ -113,11 +115,13 @@ class PersonaSwitch:
         try:
             response = await a.http.post(settings.api_base_url.rstrip('/') + f'/api/meetings/{a.sid}/handoff',
                 headers={'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()},
-                json={'persona': target}, timeout=60)
+                json={'persona': target}, timeout=5)
             response.raise_for_status()
             result = response.json()
-            return {'switched': True, 'handoff_requested': True, 'replacement': PERSONAS[target].name,
-                    'departed': result['departed']}
+            a.persona_generation += 1
+            a.stop_speech()
+            return {'switched': result['joined'], 'handoff_requested': True, 'replacement': PERSONAS[target].name,
+                    'state': result['state']}
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             a.telemetry.emit('persona_handoff_unconfirmed', target=target, error_type=type(exc).__name__)
             if stop_serial == a.gate.stop_serial:

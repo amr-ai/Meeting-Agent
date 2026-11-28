@@ -7,7 +7,7 @@ import httpx
 from pydantic import SecretStr
 
 from app.agent.personas import PERSONAS
-from app.meeting.chat.models import ENDED, split_message
+from app.meeting.chat.models import ENDED, QUIESCED, split_message
 from app.storage.chat_repository import ChatRepository
 
 log = logging.getLogger(__name__)
@@ -23,7 +23,7 @@ class ChatSender:
         meeting = await self.store.get(sid)
         if not meeting or meeting['mode'] != 'meeting' or not meeting['bot_id']:
             raise ValueError('Chat is available only for this bound Recall meeting')
-        if meeting['status'] in ENDED or time.time() > meeting['expires']:
+        if meeting['status'] in ENDED | QUIESCED or time.time() > meeting['expires']:
             raise ValueError('Meeting has ended')
         for name in type(self.settings).model_fields:
             value = getattr(self.settings, name)
@@ -63,7 +63,7 @@ class ChatSender:
                         await self.store.execute("UPDATE meeting_chat_messages SET delivery_status='cancelled',error='previous_part_not_confirmed' WHERE id=?", (mid,))
                     return
             meeting = await self.store.get(sid)
-            if not meeting or meeting['status'] in ENDED or time.time() > meeting['expires']:
+            if not meeting or meeting['status'] in ENDED | QUIESCED or time.time() > meeting['expires']:
                 await self.store.execute("UPDATE meeting_chat_messages SET delivery_status='cancelled',error='meeting_ended' WHERE id=?", (mid,))
                 return
             recent = await self.store.rows('''SELECT COUNT(*) AS n,MAX(event_time) AS latest
@@ -79,7 +79,7 @@ class ChatSender:
                 await asyncio.sleep(max(0, self.settings.chat_send_interval_seconds - (time.time() - latest)))
             # Recheck after a rate-limit wait: a call may end while we are waiting.
             meeting = await self.store.get(sid)
-            if meeting['status'] in ENDED or time.time() > meeting['expires']:
+            if not meeting or meeting['status'] in ENDED | QUIESCED or time.time() > meeting['expires']:
                 await self.store.execute("UPDATE meeting_chat_messages SET delivery_status='cancelled' WHERE id=?", (mid,))
                 return
             async with self.store.lock:

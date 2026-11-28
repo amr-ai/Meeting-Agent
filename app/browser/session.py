@@ -124,6 +124,7 @@ class BrowserSession:
         self._asset_bytes = 0
         self._current: Snapshot | None = None
         self._revision = 0
+        self.recent_actions = []
         self._has_page = False
         self.closed = False
 

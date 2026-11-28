@@ -10,7 +10,7 @@ from uuid import UUID
 
 import httpx
 
-from app.browser.presentation import Presentation, MAX_CHANNELS
+from app.browser.presentation import MAX_CHANNELS, Presentation
 from app.browser.sandbox import BrowserDenied
 from app.meeting.chat.models import ENDED
 
@@ -99,8 +99,9 @@ class RecallScreenShares:
 
     async def command(self, sid, action):
         canonical, _, demo = await self.sessions.voice_scope(self.store, self.repository, sid)
-        row = await self.store.get(str(sid))
         archive = await self.store.archive_info(str(sid))
+        # Read the transport's live state last, before reserving the share.
+        row = await self.store.get(str(sid))
         if (self.closed or sid in self.ending or demo is not None or not row or not archive
                 or row['mode'] != 'meeting' or row['status'] not in IN_CALL or row['expires'] <= time.time()
                 or archive['id'] != str(canonical) or archive['platform'] != 'google_meet'):

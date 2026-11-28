@@ -179,6 +179,8 @@ class Presentations:
     async def reap(self, store, sessions, owner):
         now = time.time()
         for canonical, state in tuple(self.channels.items()):
+            if await store.recovery_pending(canonical):
+                continue
             if canonical in sessions.demos:
                 group = [await store.get(str(canonical))]
             else:

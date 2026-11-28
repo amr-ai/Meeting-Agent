@@ -146,6 +146,11 @@ class BrowserVoiceController:
                         result = await self.action(canonical, project_id, demo, command)
                         if result.get('status') == 'denied':
                             return result
+                        if visual and not result.get('closed') and result.get('tabs') != []:
+                            browser = self.sessions.current(canonical)
+                            browser.recent_actions.append({'action': command.action, 'version': browser.version,
+                                'url': result.get('page', {}).get('url')})
+                            del browser.recent_actions[:-8]
                         if display is not None and visual:
                             await self.capture(canonical, display, result)
                 except (asyncio.CancelledError, TimeoutError):
@@ -160,7 +165,7 @@ class BrowserVoiceController:
                             version = self.sessions.current(canonical).version
                         except BrowserDenied:
                             version = None
-                        if version == display.latest.version:
+                        if (version or '') == display.latest.version:
                             display.unchanged()
                         else:
                             display.clear('unavailable')

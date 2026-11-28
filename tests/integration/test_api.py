@@ -2,7 +2,9 @@ import json
 import time
 from uuid import uuid4
 
+import httpx
 import pytest
+import respx
 from fastapi.testclient import TestClient
 
 from app.main import create_app, supervise_once
@@ -34,10 +36,11 @@ class FakeRecall:
         return {'id': 'provider-bot'}
 
     async def leave(self, bot_id):
-        pass
+        self.departed = getattr(self, 'departed', set()) | {bot_id}
 
     async def status(self, bot_id):
-        return {'status_changes': [{'code': 'in_call_recording'}]}
+        code = 'call_ended' if bot_id in getattr(self, 'departed', ()) else 'in_call_recording'
+        return {'status_changes': [{'code': code}]}
 
     async def final_transcript(self, bot_id):
         return None
@@ -126,18 +129,25 @@ def test_local_dashboard_invites_only_the_selected_persona(settings):
     app = create_app(settings, FakeLiveKit(), recall)
     origin = 'http://127.0.0.1:8000'
     headers = {'Origin': origin, 'X-Meeting-Dashboard': '1'}
-    body = {'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True, 'persona': 'mariam'}
+    body = {'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True, 'persona': 'mariam',
+            'meeting_goal': '  مراجعة التقدم  '}
+    auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
     with TestClient(app, base_url=origin, client=('127.0.0.1', 50000)) as client:
         dashboard = client.get('/dashboard')
         assert dashboard.status_code == 200 and 'type="checkbox"' not in dashboard.text
+        assert 'id="meeting-goal"' in dashboard.text and 'id="invite-project"' not in dashboard.text
         assert client.get('/dashboard', headers={'X-Forwarded-For': '127.0.0.1'}).status_code == 404
         assert client.get('/dashboard', headers={'Host': 'agent.example'}).status_code == 404
         assert client.post('/api/dashboard/join', json=body).status_code == 403
         assert client.post('/api/dashboard/join', headers=headers, json={**body, 'persona': 'unknown'}).status_code == 422
+        assert client.post('/api/dashboard/join', headers=headers, json={**body, 'meeting_goal': 'x' * 1001}).status_code == 422
         response = client.post('/api/dashboard/join', headers=headers, json=body)
         assert response.status_code == 200
         session = response.json()
         assert session['persona'] == 'mariam'
+        context_path = f"/api/meetings/{session['id']}/context"
+        assert client.post(context_path, json={}).status_code == 401
+        assert client.post(context_path, headers=auth, json={}).json()['meeting_goal'] == 'مراجعة التقدم'
         url, bridge_url, bot_name = recall.invite
         assert url == body['meeting_url'] and bot_name == 'Mariam'
         assert bridge_url.startswith('https://agent.example/bridge?persona=mariam#')
@@ -151,52 +161,34 @@ def test_local_dashboard_invites_only_the_selected_persona(settings):
         assert client.get('/api/dashboard').json()['sessions'] == []
 
 
-@pytest.mark.parametrize('failure', [None, 'invite', 'leave'])
-def test_persona_handoff_invites_same_meeting_before_leaving(settings, failure):
-    calls = []
+@pytest.mark.parametrize('billing_rejection', [True, False])
+def test_dashboard_distinguishes_recall_billing_rejection_from_timeout(settings, billing_rejection):
+    lk = FakeLiveKit()
+    app = create_app(settings, lk)
+    origin = 'http://127.0.0.1:8000'
+    headers = {'Origin': origin, 'X-Meeting-Dashboard': '1'}
+    body = {'meeting_url': 'https://meet.google.com/abc-defg-hij', 'consent_confirmed': True, 'persona': 'khaled'}
+    with respx.mock as recall, TestClient(app, base_url=origin, client=('127.0.0.1', 50000)) as client:
+        create = recall.post(f'https://{settings.recall_region}.recall.ai/api/v1/bot/')
+        if billing_rejection:
+            create.respond(402, json={'code': 'insufficient_credit_balance'})
+        else:
+            create.mock(side_effect=httpx.ReadTimeout)
 
-    class HandoffRecall(FakeRecall):
-        async def create(self, meeting_url, bridge_url, *, bot_name=None):
-            calls.append(('invite', bot_name, meeting_url))
-            assert f'persona={bot_name.lower()}' in bridge_url
-            if bot_name == 'Mariam' and failure == 'invite':
-                raise OSError('Provider did not confirm the replacement')
-            return {'id': bot_name.lower()}
-
-        async def leave(self, bot_id):
-            calls.append(('leave', bot_id))
-            if failure == 'leave' and calls.count(('leave', 'khaled')) == 1:
-                raise OSError('First leave attempt failed')
-
-    app = create_app(settings, FakeLiveKit(), HandoffRecall())
-    auth = {'Authorization': 'Bearer ' + settings.admin_api_key.get_secret_value()}
-    url = 'https://meet.google.com/abc-defg-hij'
-    with TestClient(app) as client:
-        original = client.post('/api/meetings', headers=auth, json={
-            'meeting_url': url, 'consent_confirmed': True, 'persona': 'khaled'}).json()
-        sid = original['session_id']
-        path = f'/api/meetings/{sid}'
-        assert 'url' not in client.get(path, headers=auth).json()
-        assert client.post(path + '/handoff', json={'persona': 'mariam'}).status_code == 401
-        switched = client.post(path + '/handoff', headers=auth, json={'persona': 'mariam'})
-        assert calls[:2] == [('invite', 'Khaled', url), ('invite', 'Mariam', url)]
-        if failure == 'invite':
-            assert switched.status_code == 502
-            assert client.get(path, headers=auth).json()['status'] in {'joining', 'in_call_recording'}
-            assert client.post(path + '/handoff', headers=auth, json={'persona': 'mariam'}).status_code == 409
-            assert len(calls) == 2
-            return
-        assert switched.status_code == 200
-        result = switched.json()
-        assert result['departed'] is (failure is None)
-        if failure == 'leave':
-            client.portal.call(supervise_once, app, settings)
-        assert client.get(path, headers=auth).json()['status'] == 'left'
-        assert client.get(f"/api/meetings/{result['replacement_id']}", headers=auth).json()['persona'] == 'mariam'
-        retry = client.post(path + '/handoff', headers=auth, json={'persona': 'mariam'})
-        assert retry.json()['replacement_id'] == result['replacement_id']
-        assert retry.json()['departed']
-        assert calls[2:] == [('leave', 'khaled')] * (2 if failure == 'leave' else 1)
+        response = client.post('/api/dashboard/join', headers=headers, json=body)
+        if billing_rejection:
+            assert response.status_code == 402
+            assert 'insufficient credits' in response.json()['detail']
+        else:
+            assert response.status_code == 502
+            assert 'inspect provider before retrying' in response.json()['detail']
+        assert create.call_count == 1
+        assert not lk.rooms
+        sessions = client.get('/api/dashboard').json()['sessions']
+        assert [row['status'] for row in sessions] == ([] if billing_rejection else ['join_unconfirmed'])
+        if not billing_rejection:
+            assert client.post('/api/dashboard/join', headers=headers, json=body).status_code == 409
+            assert create.call_count == 1
 
 
 def test_authenticated_live_context_and_assistant_history(settings):

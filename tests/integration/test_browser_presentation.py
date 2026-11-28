@@ -49,6 +49,19 @@ async def read_fixture(scope, url):
     return Document(scope.authorize(url), HTML)
 
 
+def test_denied_first_open_keeps_presentation_waiting(presentation_app):
+    app, auth = presentation_app
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5050)) as client:
+        session = client.post('/api/browser-demo/session', headers=auth, json={'project_name': 'Example'})
+        sid = UUID(session.json()['session_id'])
+        rejected = client.post(f'/api/meetings/{sid}/browser/{uuid4()}', headers=auth,
+                               json={'action': 'open', 'url': 'https://github.com/other/unapproved'})
+        assert rejected.json()['status'] == 'denied'
+        display = app.state.presentations.channels[sid]
+        assert display.latest.status == 'waiting'
+        assert display.latest.revision == 0 and not display.changing
+
+
 def test_presentation_websocket_scope_ack_late_join_and_cleanup(presentation_app):
     app, auth = presentation_app
     origin = {'Origin': 'http://127.0.0.1'}

@@ -56,9 +56,17 @@ def auth(settings):
 
 
 def mock_recall(client):
+    departed = set()
+
+    async def leave(bot_id):
+        departed.add(bot_id)
+
+    async def status(bot_id):
+        return {'status_changes': [{'code': 'call_ended' if bot_id in departed else 'in_call_recording'}]}
+
     return SimpleNamespace(start_screenshare=client.start_screenshare, stop_screenshare=client.stop_screenshare,
-                           leave=AsyncMock(), status=AsyncMock(return_value={
-                               'status_changes': [{'code': 'in_call_recording'}]}), final_transcript=AsyncMock(return_value=None),
+                           leave=AsyncMock(side_effect=leave), status=AsyncMock(side_effect=status),
+                           final_transcript=AsyncMock(return_value=None),
                            create=AsyncMock(side_effect=AssertionError('M5 must never create a new bot')))
 
 
@@ -75,7 +83,8 @@ async def seed(app, bot, *, platform='meet.google.com'):
 def test_remote_https_routes_cookie_origin_and_teardown(share_settings):
     settings = share_settings
     recall = SimpleNamespace(start_screenshare=AsyncMock(), stop_screenshare=AsyncMock(), leave=AsyncMock(),
-                             status=AsyncMock(), final_transcript=AsyncMock())
+                             status=AsyncMock(return_value={'status_changes': [{'code': 'call_ended'}]}),
+                             final_transcript=AsyncMock())
     app = create_app(settings, FakeLiveKit(), recall, archive_writes=False)
     origin = settings.public_base_url
     with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5050)) as client:

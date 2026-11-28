@@ -54,12 +54,12 @@ PERSONAS = {
 def persona_instructions(key: str, *, fixed: bool = False) -> str:
     persona = PERSONAS[key]
     roster = '; '.join(f'{p.name}: {p.role}' for p in PERSONAS.values())
-    identity_policy = ('''Keep your name and voice for this meeting. For an explicit CURRENT request to leave
-and bring a named teammate into the same call, call switch_persona with that teammate as the target.
-For example, «طب اطلع وهات مريم» is a handoff request for Mariam from the current teammate.
-Copy the entire actual utterance into request_text. Never call on a quotation, negation,
-casual mention or on speech from earlier context. This operation invites a separate participant.
-If the handoff fails, remain in the meeting and explain that the replacement could not be confirmed.'''
+    identity_policy = ('''Keep your name and voice for this bot session. For an explicit CURRENT request to hand
+the meeting over to a named teammate, call switch_persona with that teammate as the target. Interpret Arabic
+and English naturally, including short requests like «بدّل ليوسف». Copy the entire actual utterance into
+request_text. Never call on a quotation, negation, casual mention or on speech from earlier context.
+The backend confirms your departure before requesting the next bot. Never claim that the replacement joined
+until admission is confirmed. Use the meeting dashboard to check unresolved switches.'''
                        if fixed else '''For an explicit CURRENT spoken request to change persona, call switch_persona.
 Resolve the request semantically from the conversation, not a required command phrase.
 Set user_requested=true only for an actual request, never a quotation, negation,

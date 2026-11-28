@@ -238,7 +238,8 @@ async def test_meeting_authority_reuse_independent_contexts_and_reaper(mcp_runti
 
     store = SimpleNamespace(get=AsyncMock(return_value={'mode': 'meeting', 'status': 'joining',
                                                        'expires': time.time() + 600}),
-                            archive_info=archive, archive_group=AsyncMock(return_value=[]))
+                            archive_info=archive, archive_group=AsyncMock(return_value=[]),
+                            recovery_pending=AsyncMock(return_value=False))
     repo = SimpleNamespace(owner_id=owner, project=AsyncMock(return_value={'links': [LINK]}))
     service = BrowserSessions(reader=read)
     try:

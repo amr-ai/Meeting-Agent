@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -198,7 +198,7 @@ async def test_real_chromium_recall_screen_share_simulation(share_settings, tmp_
             serving = asyncio.create_task(server.serve(sockets=[listener]))
             try:
                 async with asyncio.timeout(25):
-                    while not server.started:
+                    while not server.started:  # noqa: ASYNC110 - uvicorn exposes only a polling flag
                         await asyncio.sleep(.04)
                 if not hosted:
                     app.state.browser_sessions._reader = read_fixture

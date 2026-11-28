@@ -7,7 +7,7 @@ import pytest
 import respx
 from fastapi.testclient import TestClient
 
-from app.main import create_app, supervise_once
+from app.main import create_app
 from app.meeting.security import sign_bridge
 from tests.unit.test_security import signed_headers
 

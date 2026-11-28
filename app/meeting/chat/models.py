@@ -5,6 +5,9 @@ import time
 from datetime import datetime, timezone
 
 ENDED = {'left', 'done', 'failed', 'fatal', 'call_ended'}
+QUIESCED = {'switch_departing', 'switch_pending', 'departure_unconfirmed', 'voice_shutdown_unconfirmed'}
+ADMITTED = {'in_call_recording', 'in_call_not_recording', 'recording_permission_allowed',
+            'recording_permission_denied'}
 
 
 def parse_chat(sid: str, bot_id: str, data: dict, event_id: str,

@@ -3,13 +3,37 @@ import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import aiosqlite
 
+from app.meeting.chat.models import ADMITTED
 from app.storage.chat_repository import CHAT_SCHEMA
-from app.storage.history import ARCHIVE_ID, ARCHIVE_OWNER, ARCHIVE_PROJECT, Enrollment, HistoryQueue
+from app.storage.history import (
+    ARCHIVE_ID,
+    ARCHIVE_OWNER,
+    ARCHIVE_PROJECT,
+    ArchiveConflict,
+    Enrollment,
+    HistoryQueue,
+    meeting_identity,
+)
 from app.storage.models import Utterance
+
+LEGACY_DEPARTURE_CONFIRMED = """EXISTS (
+    SELECT 1 FROM memory evidence WHERE evidence.meeting_id=m.id
+    AND evidence.kind='legacy_provider_departed' AND evidence.text=m.bot_id
+)"""
+
+
+def reservation_key(url):
+    platform, _, external_id, room_key = meeting_identity(url)
+    if platform == 'zoom':
+        return (platform, external_id)
+    if platform == 'microsoft_teams':
+        return (platform, urlsplit(url).path.rstrip('/'))
+    return room_key
 
 
 class Store:
@@ -79,6 +103,10 @@ class Store:
             columns = {row[1] for row in await cursor.fetchall()}
         if 'persona' not in columns:
             await self.db.execute('ALTER TABLE meetings ADD COLUMN persona TEXT')
+        async with self.db.execute('PRAGMA table_info(meeting_invites)') as cursor:
+            invite_columns = {row[1] for row in await cursor.fetchall()}
+        if 'canonical_id' not in invite_columns:
+            await self.db.execute('ALTER TABLE meeting_invites ADD COLUMN canonical_id TEXT')
         await self.history.open(self.db, columns)
         await self.db.commit()
 
@@ -115,22 +143,124 @@ class Store:
 
     async def create(self, sid: str, mode: str, lifetime: float, *, persona: str | None = None,
                      meeting_url: str | None = None, replaces: str | None = None,
-                     enrollment: Enrollment | None = None, save_invite: bool = True) -> dict:
+                     enrollment: Enrollment | None = None, save_invite: bool = True,
+                     meeting_goal: str | None = None, managed=False, switching=False) -> dict:
         created = time.time()
         async with self.transaction() as db:
+            canonical = None
+            if managed:
+                canonical = await self.reserve_slot(db, sid, meeting_url, replaces, switching)
             await db.execute('INSERT INTO meetings (id,mode,status,created,expires,persona) VALUES (?,?,?,?,?,?)',
-                             (sid, mode, 'starting', created, created + lifetime, persona))
-            if meeting_url is not None and save_invite:
-                await db.execute('INSERT INTO meeting_invites (meeting_id,url) VALUES (?,?)', (sid, meeting_url))
+                             (sid, mode, 'switch_pending' if switching else 'starting', created, created + lifetime, persona))
+            if meeting_goal:
+                await db.execute("INSERT INTO memory(meeting_id,kind,text) VALUES (?,'meeting_goal',?)",
+                                 (sid, meeting_goal))
+            if meeting_url is not None and (save_invite or managed):
+                await db.execute('INSERT INTO meeting_invites (meeting_id,url,canonical_id) VALUES (?,?,?)',
+                                 (sid, meeting_url, canonical))
             if replaces is not None:
                 await db.execute('UPDATE meeting_invites SET replacement_id=? WHERE meeting_id=?', (sid, replaces))
             if self.history.enabled and mode == 'meeting' and meeting_url and (enrollment or replaces):
-                await self.history.enroll(db, sid, meeting_url, enrollment, replaces, created)
+                await self.history.enroll(db, sid, meeting_url, enrollment, replaces, created, sequential=managed)
+                if managed and (meta := await self.history.session(db, sid)):
+                    await db.execute('UPDATE meeting_invites SET canonical_id=? WHERE meeting_id=?', (meta['id'], sid))
         return await self.get(sid)
 
+    async def reserve_slot(self, db, sid, url, replaces, switching):
+        room_key = reservation_key(url)
+        legacy_key = meeting_identity(url)[3]
+        canonical = sid
+        if replaces:
+            async with db.execute('''SELECT m.status,i.canonical_id,i.replacement_id
+                    FROM meetings m JOIN meeting_invites i ON m.id=i.meeting_id WHERE m.id=?''', (replaces,)) as cursor:
+                parent = await cursor.fetchone()
+            if (not parent or not parent['canonical_id'] or parent['replacement_id']
+                    or (switching and parent['status'] not in ADMITTED)
+                    or (not switching and parent['status'] != 'failed')):
+                raise ArchiveConflict('The source meeting can no longer be replaced')
+            canonical = parent['canonical_id']
+        async with db.execute(f'''SELECT m.*,i.url AS invitation_url FROM meetings m
+                LEFT JOIN meeting_invites i ON m.id=i.meeting_id
+                WHERE m.mode='meeting' AND m.status NOT IN ('left','done','failed','fatal','call_ended')
+                AND NOT {LEGACY_DEPARTURE_CONFIRMED}''') as cursor:
+            rows = await cursor.fetchall()
+        for raw in rows:
+            row = dict(raw)
+            if row['id'] == replaces and switching:
+                continue
+            archive = json.loads(row.get('archive') or '{}')
+            key = None
+            if row['invitation_url']:
+                try:
+                    key = reservation_key(row['invitation_url'])
+                except ValueError:
+                    pass
+            ambiguous = key is None and row['bot_id'] and (
+                not archive.get('room_key') or isinstance(room_key, tuple))
+            if key == room_key or (key is None and archive.get('room_key') == legacy_key) or ambiguous:
+                raise ArchiveConflict('This meeting already has a bot or an unresolved provider operation')
+        if switching:
+            await db.execute("UPDATE meetings SET status='switch_departing' WHERE id=?", (replaces,))
+        return canonical
+
+    async def confirm_legacy_provider_departure(self, bot_id: str) -> int:
+        """Record a verified Recall departure without rewriting historical sessions."""
+        bot_id = str(UUID(bot_id))
+        async with self.transaction() as db:
+            cursor = await db.execute("""INSERT OR IGNORE INTO memory(meeting_id,kind,text)
+                SELECT m.id,'legacy_provider_departed',m.bot_id FROM meetings m
+                WHERE m.bot_id=? AND m.mode='meeting' AND m.expires<=?
+                AND NOT EXISTS (SELECT 1 FROM meeting_invites i WHERE i.meeting_id=m.id AND i.canonical_id IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM memory e WHERE e.meeting_id=m.id AND e.kind='voice_lease')""",
+                (bot_id, time.time()))
+            return cursor.rowcount
+
     async def invitation(self, sid: str) -> dict | None:
-        rows = await self.rows('SELECT url,replacement_id FROM meeting_invites WHERE meeting_id=?', (sid,))
+        rows = await self.rows('SELECT url,replacement_id,canonical_id FROM meeting_invites WHERE meeting_id=?', (sid,))
         return rows[0] if rows else None
+
+    async def logical_group(self, sid: str) -> list[dict]:
+        invite = await self.invitation(sid)
+        if not invite or not invite['canonical_id']:
+            row = await self.get(sid)
+            return [row] if row else []
+        return await self.rows('''SELECT m.id,m.status,m.bot_id,m.persona,m.expires,m.created
+             FROM meetings m JOIN meeting_invites i ON m.id=i.meeting_id
+             WHERE i.canonical_id=? ORDER BY m.created,m.id''', (invite['canonical_id'],))
+
+    async def recovery_pending(self, canonical):
+        return bool(await self.rows("""SELECT 1 FROM meeting_invites i JOIN memory e ON i.meeting_id=e.meeting_id
+            JOIN meetings m ON m.id=i.meeting_id WHERE i.canonical_id=? AND m.status='failed'
+            AND i.replacement_id IS NULL AND e.kind='switch_failure' AND m.expires>?""", (str(canonical), time.time())))
+
+    async def previous_participant_names(self, sid):
+        rows = await self.rows("""SELECT DISTINCT p.name FROM participants p JOIN meeting_invites i
+            ON i.meeting_id=p.meeting_id WHERE p.meeting_id<>? AND p.name<>'Unknown'
+            AND i.canonical_id=(SELECT canonical_id FROM meeting_invites WHERE meeting_id=?)
+            ORDER BY p.name LIMIT 16""", (sid, sid))
+        return [row['name'] for row in rows]
+
+    async def voice_lease(self, sid, token, *, release=False):
+        async with self.transaction() as db:
+            if release:
+                cursor = await db.execute("DELETE FROM memory WHERE meeting_id=? AND kind='voice_lease' AND text=?", (sid, token))
+                return bool(cursor.rowcount)
+            async with db.execute('SELECT status,expires FROM meetings WHERE id=?', (sid,)) as cursor:
+                row = await cursor.fetchone()
+            if not row or row['status'] not in ADMITTED or row['expires'] <= time.time():
+                return False
+            async with db.execute("""SELECT 1 FROM memory WHERE kind='voice_lease' AND (
+                    meeting_id=? OR meeting_id IN (SELECT meeting_id FROM meeting_invites
+                        WHERE canonical_id=(SELECT canonical_id FROM meeting_invites WHERE meeting_id=?)))""",
+                                  (sid, sid)) as cursor:
+                if await cursor.fetchone():
+                    return False
+            await db.execute("INSERT INTO memory VALUES (?,'voice_lease',?)", (sid, token))
+            return True
+
+    async def meeting_goal(self, sid: str) -> str | None:
+        rows = await self.rows("SELECT text FROM memory WHERE meeting_id=? AND kind='meeting_goal' LIMIT 1", (sid,))
+        return rows[0]['text'] if rows else None
 
     async def get(self, sid: str) -> dict | None:
         rows = await self.rows('SELECT * FROM meetings WHERE id=?', (sid,))
@@ -172,6 +302,19 @@ class Store:
         if self.history.enabled:
             async with self.transaction() as db:
                 await self.history.record(db, sid, data_type, key, payload, occurred_at, inbound=inbound)
+
+    async def mark_departed(self, sid, occurred_at):
+        async with self.transaction() as db:
+            async with db.execute("SELECT text FROM memory WHERE meeting_id=? AND kind='provider_departed_at'",
+                                  (sid,)) as cursor:
+                if existing := await cursor.fetchone():
+                    return float(existing['text'])
+            await db.execute("INSERT INTO memory VALUES (?,'provider_departed_at',?)", (sid, str(occurred_at)))
+            if self.history.enabled:
+                meta = await self.history.session(db, sid)
+                if meta and meta['capture_from'] is not None and meta['capture_until'] is None:
+                    await self.history.save_meta(db, sid, dict(meta, capture_until=occurred_at))
+            return occurred_at
 
     async def update(self, sid: str, status: str, bot_id: str | None = None) -> None:
         sql = 'UPDATE meetings SET status=?,bot_id=COALESCE(?,bot_id) WHERE id=?'

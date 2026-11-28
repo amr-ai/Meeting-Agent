@@ -1,4 +1,4 @@
-"""Bounded metadata-only input diagnostics; never record or gate audio."""
+"""Bounded metadata-only bridge diagnostics; never record or gate audio."""
 import json
 import time
 
@@ -53,3 +53,16 @@ class InputHealth:
         if stage != 'energy':
             self.link.record('browser-input-' + str(time.monotonic_ns()), 'control',
                              'Meeting audio bridge: ' + stage)
+
+    def browser_output(self, payload):
+        try:
+            event = json.loads(payload)
+        except (ValueError, TypeError):
+            return
+        stage = event.get('stage') if isinstance(event, dict) else None
+        if not isinstance(stage, str) or stage not in {'attached', 'playing', 'blocked', 'paused', 'detached'}:
+            return
+        ready = event.get('ready')
+        self.agent.telemetry.emit('browser_output_audio', stage_name=stage,
+                                  paused=event.get('paused') is True, muted=event.get('muted') is True,
+                                  ready=ready if type(ready) is int and 0 <= ready <= 4 else 0)

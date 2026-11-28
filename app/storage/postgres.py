@@ -90,6 +90,13 @@ class PostgresRepository:
                 WHERE id=$1 AND owner_id=$2''', project_id, self.owner_id)
         return decode(row) if row else None
 
+    async def search_projects(self, name):
+        async with self.transaction() as conn:
+            rows = await conn.fetch('''SELECT name,description,links,lower(name)=lower($2) AS exact
+                FROM meeting_app.projects WHERE owner_id=$1 AND strpos(lower(name),lower($2))>0
+                ORDER BY exact DESC,lower(name),id LIMIT 6''', self.owner_id, name)
+        return [decode(row) for row in rows]
+
     async def save_project(self, name, description, links, project_id=None):
         async with self.transaction() as conn:
             if project_id is None:

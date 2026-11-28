@@ -7,7 +7,7 @@ from pydantic import SecretStr
 
 from app.agent.personas import PERSONAS
 from app.meeting.chat.mention_detector import MentionDetector
-from app.meeting.chat.models import ENDED
+from app.meeting.chat.models import ENDED, QUIESCED
 from app.meeting.chat.responder import ChatReplyWorkflow
 from app.meeting.chat.sender import ChatSender
 from app.memory.context import context
@@ -43,6 +43,15 @@ class ChatService:
             task.cancel()
         await asyncio.gather(*self.tasks, *self.active.values(), *self.research_running.values(), return_exceptions=True)
 
+    async def quiesce(self, sid):
+        if task := self.active.get(sid):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        jobs = await self.store.rows("""SELECT id FROM chat_voice_jobs WHERE meeting_id=?
+            AND status IN ('pending','running','waiting')""", (sid,))
+        for job in jobs:
+            await self.cancel_research(sid, job['id'])
+
     async def process(self, row):
         sid, mid = row['meeting_id'], row['id']
         async with self.locks.setdefault(sid, asyncio.Lock()):
@@ -51,7 +60,7 @@ class ChatService:
                 return
             row = latest[0]
             meeting = await self.store.get(sid)
-            if (not meeting or meeting['status'] in ENDED or time.time() > meeting['expires'] or
+            if (not meeting or meeting['status'] in ENDED | QUIESCED or time.time() > meeting['expires'] or
                     row['source'] == 'recall-recovery' or time.time() - row['event_time'] > self.settings.chat_max_reply_age_seconds):
                 await self.finish(mid, 'history_only')
                 return
@@ -220,6 +229,10 @@ class ChatService:
     async def process_research(self, job, workflow=None):
         workflow = workflow or ResearchChatWorkflow(self.store, self.sender, self.workflow)
         sid, jid = job['meeting_id'], job['id']
+        meeting = await self.store.get(sid)
+        if not meeting or meeting['status'] in ENDED | QUIESCED:
+            await self.cancel_research(sid, jid)
+            return
         async with self.store.lock:
             claimed = await self.store.db.execute("UPDATE chat_voice_jobs SET status='running' WHERE id=? AND status IN ('pending','waiting')", (jid,))
             await self.store.db.commit()

@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from app.main import create_app
+from app.main import create_app, supervise_once
 from app.storage.history import Enrollment
 from app.storage.models import Utterance
 from app.storage.postgres import ArchiveSync, PostgresRepository, UnknownProject
@@ -180,12 +180,12 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
         base = {'consent_confirmed': True, 'persist_meeting': True, 'project_id': project['id'],
                 'meeting_url': 'https://zoom.us/j/12345678901?pwd=fixture-private-password'}
         first = client.post('/api/dashboard/join', headers=LOCAL, json={**base, 'persona': 'adam'}).json()
-        second = client.post('/api/dashboard/join', headers=LOCAL, json={**base, 'persona': 'mariam'}).json()
-        assert first['meeting_id'] == second['meeting_id'] and first['id'] != second['id']
+        assert client.post('/api/dashboard/join', headers=LOCAL, json={**base, 'persona': 'mariam',
+            'meeting_url': 'https://sprints.zoom.us/j/12345678901?pwd=another-invite'}).status_code == 409
         mid = UUID(first['meeting_id'])
         repo, store = app.state.archive_repository, app.state.store
         primary = client.get(f"/api/meetings/{first['id']}", headers=auth).json()['bot_id']
-        secondary = client.get(f"/api/meetings/{second['id']}", headers=auth).json()['bot_id']
+        client.portal.call(supervise_once, app, settings)
         voice = words('An Arabic fixture جملة', 2)
         participant = {'id': 7, 'name': 'Human Speaker'}
 
@@ -193,7 +193,6 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
             ('transcript.partial_data', primary, words('intermediate', 2)),
             ('transcript.data', primary, voice),
             ('transcript.data', primary, voice),
-            ('transcript.data', secondary, voice),
             ('participant_events.join', primary, {'participant': participant, 'timestamp': observation(3)}),
             ('participant_events.chat_message', primary, {'participant': participant, 'timestamp': observation(4),
                 'data': {'text': 'Notes https://example.org/?token=fixture-token', 'to': 'everyone'}}),
@@ -201,23 +200,22 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
             body = recall_event(event, bot, data)
             headers = signed_headers(settings, body, mid=str(uuid4()))
             assert client.post('/webhooks/recall/', content=body, headers=headers).status_code == 200
-        for invited, speaker in [(first, 'Adam'), (second, 'Mariam')]:
-            assert client.post(f"/api/meetings/{invited['id']}/conversation", headers=auth,
-                json={'event_key': 'same-native-id', 'role': 'assistant',
-                      'text': 'This agent reply is distinct', 'speaker': speaker}).status_code == 200
+        assert client.post(f"/api/meetings/{first['id']}/conversation", headers=auth,
+            json={'event_key': 'same-native-id', 'role': 'assistant',
+                  'text': 'This agent reply is distinct', 'speaker': 'Adam'}).status_code == 200
         assert client.portal.call(app.state.chat.sender.send_chat_message,
-                                  second['id'], 'Test outgoing chat', 'm1-outgoing')['accepted']
+                                  first['id'], 'Test outgoing chat', 'm1-outgoing')['accepted']
 
         async def projected():
             rows = await repo.meeting_data(mid, None, 20)
-            return rows if len(rows) >= 6 else None
+            return rows if len(rows) >= 5 else None
 
         rows = client.portal.call(eventually, projected)
-        assert len(rows) == 6
+        assert len(rows) == 5
         assert {row['data_type'] for row in rows} == {'transcript', 'chat_message', 'participant'}
         assert sum(row['payload'].get('text') == voice['words'][0]['text'] for row in rows) == 1
         assert {row['payload']['speaker'] for row in rows if row['payload'].get('role') == 'assistant'} == {
-            'Adam', 'Mariam',
+            'Adam',
         }
         assert all('fixture-token' not in str(row) and 'intermediate' not in str(row) for row in rows)
         assert any(row['payload'].get('direction') == 'outgoing' for row in rows)
@@ -228,9 +226,21 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
         assert client.delete(f"/api/dashboard/projects/{project['id']}", headers=LOCAL).status_code == 409
 
         handoff = client.post(f"/api/meetings/{first['id']}/handoff", headers=auth, json={'persona': 'mariam'})
-        assert handoff.status_code == 200 and handoff.json()['replacement_id'] == second['id']
-        assert client.portal.call(store.archive_info, second['id'])['id'] == str(mid)
-        cutoff = client.portal.call(store.archive_info, second['id'])['capture_from']
+        assert handoff.status_code == 202 and not handoff.json()['joined']
+        second = handoff.json()['replacement_id']
+
+        async def admitted():
+            candidate = await store.get(second)
+            return candidate if candidate['status'] == 'in_call_recording' else None
+
+        secondary = client.portal.call(eventually, admitted)['bot_id']
+        assert client.portal.call(store.archive_info, second)['id'] == str(mid)
+        cutoff = client.portal.call(store.archive_info, second)['capture_from']
+        outgoing_cutoff = client.portal.call(store.archive_info, first['id'])['capture_until']
+        assert outgoing_cutoff <= cutoff
+        assert client.post(f'/api/meetings/{second}/conversation', headers=auth,
+            json={'event_key': 'same-native-id', 'role': 'assistant',
+                  'text': 'This agent reply is distinct', 'speaker': 'Mariam'}).status_code == 200
         for spoken, stamp in [('overlap dropped', cutoff - 1), ('after handoff', cutoff + .1)]:
             body = recall_event('transcript.data', secondary, words(spoken, 5, stamp))
             headers = signed_headers(settings, body, mid=str(uuid4()))
@@ -238,7 +248,7 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
         reconciled = Utterance(meeting_id=first['id'], bot_id=primary, participant_id='7',
             speaker='Human Speaker', text='Correct authoritative phrasing', start=2,
             source='recall-final', provider_event_id='artifact',
-            metadata={'absolute_time': cutoff - .1})
+            metadata={'absolute_time': outgoing_cutoff - .1})
         client.portal.call(store.reconcile, first['id'], [reconciled])
 
         async def updated():
@@ -248,8 +258,13 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
 
         texts = client.portal.call(eventually, updated)
         assert len(texts) == 4 and 'overlap dropped' not in texts
+        async def coverage_gap():
+            rows = await repo.meeting_data(mid, 'decision', 20)
+            return next((row['payload'] for row in rows if row['payload'].get('event') == 'capture_gap'), None)
+
+        assert client.portal.call(eventually, coverage_gap)['duration_seconds'] >= 0
         assert client.delete(f'/api/meeting-history/{mid}', headers=auth).status_code == 409
-        assert client.post(f"/api/meetings/{second['id']}/leave", headers=auth).status_code == 200
+        assert client.post(f'/api/meetings/{second}/leave', headers=auth).status_code == 200
         deleted = client.delete(f'/api/meeting-history/{mid}', headers=auth)
         assert deleted.json() == {'deleted': True, 'persistent_delete_pending': True}
 
@@ -260,9 +275,10 @@ def test_one_canonical_meeting_projects_supported_events_and_reconciles(settings
         assert client.get(f"/api/meetings/{first['id']}", headers=auth).status_code == 404
         next_call = client.post('/api/dashboard/join', headers=LOCAL, json={**base, 'persona': 'adam'}).json()
         assert next_call['meeting_id'] != str(mid)
+        client.portal.call(supervise_once, app, settings)
         new_handoff = client.post(f"/api/meetings/{next_call['id']}/handoff", headers=auth,
                                   json={'persona': 'youssef'})
-        assert new_handoff.status_code == 200
+        assert new_handoff.status_code == 202
         assert client.portal.call(store.archive_info, new_handoff.json()['replacement_id'])['id'] == (
             next_call['meeting_id'])
 

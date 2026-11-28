@@ -52,8 +52,9 @@ that a particular organization's meeting will admit the bot.
 4. Use **Leave** on the teammate's card to remove them.
 
 To hand off by voice, ask the current teammate to leave and name the replacement, for example
-“يا خالد اطلع وهات مريم”. The replacement requests entry to the same link and the first teammate
-leaves once the request has been sent. The host may still need to admit the replacement.
+“يا خالد اطلع وهات مريم”. The app confirms the current bot's departure and closes its
+voice session before requesting the replacement on the same link. The host may need to admit the replacement.
+See [sequential switching and pilot instructions](docs/SEQUENTIAL_PERSONA_SWITCHING.md).
 
 The dashboard displays each teammate's meeting status. For conversation and tool activity
 in the terminal, run `.venv\Scripts\python.exe -m scripts.meeting_tunnel`. Examples:
@@ -98,7 +99,7 @@ This saves received text, not a guarantee that ASR recognized every spoken word.
 
 ### Voice personas
 
-Dashboard invitations keep the selected name and voice for the meeting. The command-line
+Dashboard invitations use the selected name and voice for that bot's session. The local microphone
 flow starts as **Khaled (Iapetus)** and supports switching by voice. The other roles are
 **Mariam (Kore)**, an involved client in a role-play; **Youssef (Charon)**, a practical
 project manager; and **Adam (Puck)**, an analytical technical lead. They share the
@@ -111,13 +112,10 @@ a name or a persona recommending a colleague does not itself switch roles. After
 successful switch, use the active persona's name to wake it. Silence does not stop
 the conversation; an explicit stop still returns it to listening only.
 
-Switching keeps the Recall bot, LiveKit room and conversation history. Only the
-Gemini connection restarts with the new voice and prompt. A switch can introduce
-a connection pause (12-second setup deadline, plus up to 12 seconds for rollback).
-Actual latency and expressive delivery require a live listening test; naturalness
-is prompted, not guaranteed. Ordinary turns do not add a separate routing-model call.
-Failures retain the previous identity and attempt to restore its voice. A complete
-network outage can still prevent recovery. Restarting a worker starts as Khaled.
+A meeting handoff keeps the logical meeting, context, and safe browser state across bot sessions.
+Participants may need to admit the replacement and explicitly ask it to resume screen sharing.
+Local microphone mode retains its in-place voice switch with a 12-second setup deadline.
+Actual voice delivery and switch timing can be measured in an approved pilot.
 
 Requested voices `Nika` and `Koda` were not in the installed Gemini Live catalogue;
 the user approved `Kore` and `Charon` instead. No silent substitutions are made.

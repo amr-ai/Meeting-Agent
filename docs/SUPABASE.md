@@ -44,10 +44,9 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) { py -3.13 -m venv .venv }
 
 ## Use the Meeting Desk
 
-1. Open **Projects and human profiles**. Under **Projects**, choose **New project**, enter a name and description, and add links. Each link has a stable resource key, type, label, and public HTTPS URL. For example, a `github` link with key `source-code` can point to `https://github.com/amr-ai/Meeting-Agent`. Save the project. To edit or remove a link, select the record, change its links, and save again.
-2. Under **Human profiles**, choose **New profile**. Enter a name and role, add optional information such as `{"skills":["Python"]}`, select any associated projects, and add optional public profile links. Save the profile. Associations help narrow searches.
-3. On the existing invite form, pick a project or **No project**. If participants explicitly consent to durable storage, check the persistence consent checkbox for the first invitation. The existing recording and transcription consent still applies. Additional personas and handoffs inherit the active meeting's project and archive decision.
-4. Project deletion requires that its active and persistent meeting references are cleared. Deleting an unreferenced project removes its optional associations from profiles. Profile deletion affects only the selected human profile.
+To invite a persona, enter the meeting link and optionally add a meeting goal. The agent uses the goal as session context. During a call, ask the agent for a project by name, such as “What's the GitHub link for Meeting Agent?” The dashboard sends no archive opt-in. The API still accepts an explicit archive opt-in from an authorized caller with participant consent.
+
+Catalog management is available through the loopback-only endpoints `GET` and `POST /api/dashboard/projects` and `/api/dashboard/profiles`, and `PUT` and `DELETE` on the corresponding `/{id}` paths. Writes require the local dashboard origin and `X-Meeting-Dashboard: 1`. Project deletion requires that its active and persistent meeting references are cleared. Deleting an unreferenced project removes its optional associations from profiles.
 
 ## Backend tools and persistence
 
@@ -86,7 +85,7 @@ The database integration suite verifies role scope, dashboard CRUD, the GitHub f
 
 ## M0 and M1 changes
 
-- Added `app/meeting/project_api.py`, `app/storage/history.py`, `app/storage/postgres.py`, `static/dashboard/catalog.js`, `supabase/migrations/20261127173413_meeting_agent_persistence.sql`, `tests/integration/test_persistent_meetings.py`, and `docs/SUPABASE.md`.
+- Added `app/meeting/project_api.py`, `app/storage/history.py`, `app/storage/postgres.py`, `supabase/migrations/20261127173413_meeting_agent_persistence.sql`, `tests/integration/test_persistent_meetings.py`, and `docs/SUPABASE.md`.
 - Updated `.env.example`, `README.md`, `pyproject.toml`, `requirements.lock`, `app/config/settings.py`, `app/main.py`, `app/meeting/events.py`, `app/meeting/chat/sender.py`, `app/storage/chat_repository.py`, `app/storage/sqlite.py`, `static/dashboard/index.html`, `static/dashboard/dashboard.css`, `static/dashboard/dashboard.js`, and `tests/unit/test_recall_reconcile.py`.
 
 **Verified baseline.** The original complete suite passed 433 tests and failed one. The final-transcript supervisor fixture lacked the application's `meeting_changes` lock and failed before requesting the transcript. The fixture now provides that lock and both cases verify the provider request. Runtime handling for empty transcripts was preserved.

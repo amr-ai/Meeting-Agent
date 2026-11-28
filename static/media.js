@@ -3,11 +3,14 @@ import {AudioLatencyProbe} from './latency.js';
 
 // Only browser media and transport responsibilities live here.
 export class AudioConnection {
-  constructor(token, status, {measureLatency = false, onTrack = null, onSessionToken = null} = {}) {
+  constructor(token, status, {measureLatency = false, onTrack = null, onSessionToken = null,
+                              onPlaybackState = null} = {}) {
     this.measureLatency = measureLatency; this.onTrack = onTrack; this.onSessionToken = onSessionToken;
+    this.onPlaybackState = onPlaybackState;
     this.token = token; this.status = status; this.closed = false;
     this.room = new Room(); this.audio = document.querySelector('#audio');
     this.attached = null; this.retry = 0; this.timer = null;
+    this.playbackAttempts = 0; this.outputState = '';
   }
   async credentials() {
     const response = await fetch('/api/bridge/session', {method:'POST',
@@ -64,13 +67,67 @@ export class AudioConnection {
     }
   }
   async attach(track) {
-    if (track === this.attached) return;
-    this.attached?.detach(this.audio); this.attached = track; track.attach(this.audio);
+    if (track === this.attached) return this.tryPlayback();
+    this.detachOutput();
+    this.attached = track;
+    this.audio.muted = false; this.audio.defaultMuted = false; this.audio.volume = 1;
+    track.attach(this.audio);
+    this.reportOutput('attached');
     try { this.onTrack?.('output', track.mediaStreamTrack); } catch { /* Optional visual only. */ }
     try { this.probe?.watch('output', track.mediaStreamTrack); }
     catch { console.warn('Output audio observation unavailable'); }
-    try { await this.room.startAudio(); await this.audio.play(); this.status('Listening — audio connected'); }
-    catch { this.status('Audio playback was blocked. Reconnect with a user gesture.'); }
+    await this.tryPlayback();
+  }
+  reportOutput(stage) {
+    if (stage === this.outputState) return;
+    this.outputState = stage;
+    try { this.onPlaybackState?.(stage); } catch { /* Optional status UI. */ }
+    const payload = new TextEncoder().encode(JSON.stringify({
+      stage, paused:this.audio.paused === true, muted:this.audio.muted === true || this.audio.volume === 0,
+      ready:Number.isInteger(this.audio.readyState) ? this.audio.readyState : 0,
+    }));
+    try { this.room.localParticipant.publishData(payload, {reliable:true, topic:'output-audio-health'}).catch(() => {}); }
+    catch { /* Diagnostics must not interrupt playout. */ }
+  }
+  resumePlayback() {
+    clearTimeout(this.playbackTimer); this.playbackTimer = null; this.playbackAttempts = 0;
+    return this.tryPlayback();
+  }
+  async tryPlayback() {
+    const track = this.attached;
+    if (this.closed || !track || this.playingTrack === track || this.playbackTimer) return;
+    if (this.outputState === 'playing' && !this.audio.paused) return;
+    this.playingTrack = track;
+    try {
+      // The element can play even when the room's SDK audio-unlock attempt rejects.
+      // Start both synchronously so a local viewer's click can unlock either one.
+      try { this.room.startAudio().catch(() => {}); } catch { /* The element still gets its own attempt. */ }
+      await this.audio.play();
+      if (this.closed || this.attached !== track) return;
+      if (this.audio.paused || this.audio.muted || this.audio.volume === 0) throw Error('Output is paused or muted');
+      this.reportOutput('playing');
+      this.status('Listening — audio connected');
+    } catch {
+      if (this.closed || this.attached !== track) return;
+      this.reportOutput('blocked');
+      this.status('Agent audio playback is blocked');
+      if (++this.playbackAttempts <= 3) {
+        this.playbackTimer = setTimeout(() => {
+          this.playbackTimer = null;
+          return this.tryPlayback();
+        }, 500 * this.playbackAttempts);
+      }
+    } finally {
+      if (this.playingTrack === track) this.playingTrack = null;
+    }
+  }
+  detachOutput() {
+    clearTimeout(this.playbackTimer); this.playbackTimer = null; this.playbackAttempts = 0;
+    if (!this.attached) return;
+    const track = this.attached;
+    this.attached = null; this.playingTrack = null;
+    track.detach(this.audio);
+    this.reportOutput('detached');
   }
   async connect() {
     this.status('Connecting'); const data = await this.credentials();
@@ -97,24 +154,36 @@ export class AudioConnection {
     });
     this.room.on(RoomEvent.ParticipantDisconnected, p => {
       if (p.identity === this.agentIdentity) {
-        this.attached?.detach(this.audio); this.attached = null;
-          this.status('Voice agent reconnecting; microphone retained');
-          this.recoverAgent();
+        this.detachOutput();
+        this.status('Voice agent reconnecting; microphone retained');
+        this.recoverAgent();
       }
     });
     this.room.on(RoomEvent.TrackUnsubscribed, track => {
-      if (this.attached === track) { track.detach(this.audio); this.attached = null; }
+      if (this.attached === track) this.detachOutput();
+    });
+    this.room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+      if (this.room.canPlaybackAudio && this.audio.paused) this.resumePlayback();
     });
     this.room.on(RoomEvent.Reconnecting, () => this.status('Reconnecting'));
     this.room.on(RoomEvent.Reconnected, () => { this.retry = 0; this.reconcile(); });
     this.room.on(RoomEvent.Disconnected, () => { if (!this.closed) this.recover(); });
-    this.audio.addEventListener('playing', () => console.info(JSON.stringify({
-      event:'playback_element_playing', session_id:this.sessionId,
-      clock_id:performance.timeOrigin, monotonic_ms:performance.now(),
-      note:'Element playback event, not per-turn audible speech'})));
+    this.audio.addEventListener('playing', () => {
+      if (this.attached && !this.audio.muted && this.audio.volume > 0) {
+        this.reportOutput('playing');
+        this.status('Listening — audio connected');
+      }
+    });
+    this.audio.addEventListener('pause', () => {
+      if (!this.closed && this.attached && this.outputState === 'playing') {
+        this.reportOutput('paused');
+        this.tryPlayback();
+      }
+    });
     await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
     if (this.closed) { await this.room.disconnect(); return; }
-    await this.publishInput(); this.reconcile(); this.status('Listening — waiting for agent audio');
+    await this.publishInput(); this.reconcile();
+    if (!this.attached) this.status('Listening — waiting for agent audio');
   }
   async publishInput() {
     if (this.publishing) return this.publishing;
@@ -168,7 +237,8 @@ export class AudioConnection {
     } finally { this.recovering = false; }
   }
   async close() {
-    this.closed = true; clearTimeout(this.timer); clearTimeout(this.agentTimer); clearInterval(this.healthTimer); this.attached?.detach(this.audio);
+    this.closed = true; clearTimeout(this.timer); clearTimeout(this.agentTimer); clearInterval(this.healthTimer);
+    this.detachOutput();
     this.probe?.close();
     this.stream?.getTracks().forEach(t => t.stop()); await this.room.disconnect();
     this.room.removeAllListeners();

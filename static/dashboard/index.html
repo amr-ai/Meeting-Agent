@@ -23,53 +23,19 @@
         <label for="meeting-url">Meeting link</label>
         <input type="url" id="meeting-url" name="meeting-url" placeholder="https://meet.google.com/…" autocomplete="off" required>
         <p class="platforms">Google Meet, Zoom or Microsoft Teams</p>
-        <div id="invite-project-fields" class="catalog-fields" hidden>
-          <label>Project <select id="invite-project" aria-label="Project"><option value="">No project</option></select></label>
-          <label id="persist-consent-label" class="persist-consent">Participants agree to keep this meeting's transcript and activity in persistent storage.</label>
-        </div>
+        <label for="meeting-goal">Meeting goal <span class="optional">(optional)</span></label>
+        <textarea id="meeting-goal" name="meeting-goal" rows="3" maxlength="1000" dir="auto" placeholder="e.g. Review progress and agree on next steps"></textarea>
         <div class="selection" id="selection">Select a teammate from the roster.</div>
         <button class="send" id="send" type="submit" aria-describedby="invite-consent" disabled>Send join request <span aria-hidden="true">↗</span></button>
         <p class="invite-consent" id="invite-consent">Sending confirms participants agree to the assistant and transcription.</p>
         <p id="feedback" class="feedback" role="status"></p>
+        <div id="switch-failures" aria-live="polite"></div>
       </form>
       <section class="roster" aria-labelledby="roster-heading">
         <header class="roster-heading"><h2 id="roster-heading">Your team</h2><span>4 teammates</span></header>
         <div class="cards" id="cards"></div>
       </section>
     </div>
-    <details class="invite catalog" id="project-catalog" hidden>
-      <summary>Projects and human profiles</summary>
-      <p id="catalog-feedback" class="feedback" role="status"></p>
-      <button type="button" id="catalog-refresh" class="catalog-button">Reload projects and profiles</button>
-      <div class="catalog-grid">
-        <form class="catalog-fields" id="edit-project">
-          <h2>Projects</h2>
-          <label>Choose project <select name="record" aria-label="Choose project"><option value="">New project</option></select></label>
-          <label>Name <input name="name" required maxlength="160"></label>
-          <label>Description <textarea name="description" maxlength="4000" rows="2"></textarea></label>
-          <div class="catalog-fields" data-links></div>
-          <button type="button" class="catalog-button" data-add-link>Add resource link</button>
-          <div class="catalog-actions">
-            <button type="submit" class="catalog-button">Save project</button>
-            <button type="button" class="catalog-button" data-delete disabled>Delete project</button>
-          </div>
-        </form>
-        <form class="catalog-fields" id="edit-profile">
-          <h2>Human profiles</h2>
-          <label>Choose profile <select name="record" aria-label="Choose profile"><option value="">New profile</option></select></label>
-          <label>Name <input name="name" required maxlength="160"></label>
-          <label>Role <input name="role" maxlength="160"></label>
-          <label>Profile information (JSON object) <textarea name="info" maxlength="14000" rows="3">{}</textarea></label>
-          <label>Associated projects <select name="projects" aria-label="Associated projects" multiple size="4"></select></label>
-          <div class="catalog-fields" data-links></div>
-          <button type="button" class="catalog-button" data-add-link>Add profile link</button>
-          <div class="catalog-actions">
-            <button type="submit" class="catalog-button">Save profile</button>
-            <button type="button" class="catalog-button" data-delete disabled>Delete profile</button>
-          </div>
-        </form>
-      </div>
-    </details>
   </main>
 </body>
 </html>

@@ -40,6 +40,19 @@ class ResponseGate:
         self.deadline = 0.0
         self.decided = asyncio.Event()
         self.last_claim_reason = 'no_decision'
+        self._reply_holds = set()
+
+    @property
+    def reply_held(self) -> bool:
+        return bool(self._reply_holds)
+
+    def hold_reply(self):
+        token = object()
+        self._reply_holds.add(token)
+        return token
+
+    def release_reply(self, token):
+        self._reply_holds.discard(token)
 
     def set_names(self, names: str) -> None:
         variants = [re.escape(normalize(n.strip())) for n in names.split(',') if n.strip()]
@@ -47,6 +60,7 @@ class ResponseGate:
 
     def reset(self) -> None:
         self.epoch += 1
+        self._reply_holds.clear()
         if self.local:
             self.silenced = False
         self.authorized = (self.local and not self.silenced) or self.followup_allowed()
@@ -191,6 +205,7 @@ class ResponseGate:
         return final or bool(re.search(strong, stripped))
 
     def silence(self) -> None:
+        self._reply_holds.clear()
         self.epoch += 1
         self.silenced = True
         self.conversation_active = False
@@ -219,6 +234,9 @@ class ResponseGate:
         """
         if self.silenced:
             self.last_claim_reason = 'explicit_stop'
+            return False, self.last_claim_reason
+        if self.reply_held:
+            self.last_claim_reason = 'presentation_pending'
             return False, self.last_claim_reason
         if not self.decided.is_set() and not self.local:
             self.last_claim_reason = 'undetermined'

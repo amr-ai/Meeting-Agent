@@ -1,6 +1,7 @@
 import asyncio
 import random
 from urllib.parse import urlparse
+from uuid import UUID
 
 import httpx
 
@@ -8,24 +9,28 @@ from app.config.settings import Settings
 from app.meeting.security import sign_video, validate_meeting_url, verify_bridge
 
 
+class RecallInsufficientCreditsError(Exception):
+    """Recall rejected bot creation because the credit balance was too low."""
+
+
 class RecallClient:
     def __init__(self, client: httpx.AsyncClient, settings: Settings):
         self.client, self.settings = client, settings
         self.base = f'https://{settings.recall_region}.recall.ai/api/v1'
 
-    async def request(self, method: str, path: str, payload: dict | None = None) -> dict:
+    async def request(self, method: str, path: str, payload: dict | None = None, *, attempts: int = 3) -> dict:
         # Retry safe GETs and explicit pre-acceptance capacity errors only. An ambiguous
         # POST timeout must be inspected by an operator rather than creating a second bot.
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
                 response = await self.client.request(method, self.base + path, json=payload,
                     headers={'Authorization': self.settings.recall_api_key.get_secret_value()}, timeout=20)
             except httpx.TransportError:
-                if method != 'GET' or attempt == 2:
+                if method != 'GET' or attempt == attempts - 1:
                     raise
                 await asyncio.sleep(0.5 * 2**attempt)
                 continue
-            if response.status_code in {429, 503, 507} and attempt < 2:
+            if response.status_code in {429, 503, 507} and attempt < attempts - 1:
                 delay = response.headers.get('Retry-After', '')
                 await asyncio.sleep(min(float(delay), 10) if delay.isdigit()
                                     else random.uniform(0.3, 0.8) * 2**attempt)
@@ -33,6 +38,13 @@ class RecallClient:
             response.raise_for_status()
             return response.json() if response.content else {}
         raise RuntimeError('Recall request exhausted retries')
+
+    async def start_screenshare(self, bot_id: UUID, url: str) -> None:
+        await self.request('POST', f'/bot/{bot_id}/output_media/',
+                           {'screenshare': {'kind': 'webpage', 'config': {'url': url}}}, attempts=1)
+
+    async def stop_screenshare(self, bot_id: UUID) -> None:
+        await self.request('DELETE', f'/bot/{bot_id}/output_media/', {'screenshare': True}, attempts=1)
 
     async def create(self, meeting_url: str, bridge_url: str, *, bot_name: str | None = None) -> dict:
         s = self.settings
@@ -65,7 +77,12 @@ class RecallClient:
                 'url': websocket_origin + f'/ws/recall-video/{sid}/?token=' + sign_video(sid, s),
                 'events': ['video_separate_h264.data', 'participant_events.screenshare_on',
                            'participant_events.screenshare_off', 'participant_events.leave']})
-        return await self.request('POST', '/bot/', payload)
+        try:
+            return await self.request('POST', '/bot/', payload)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 402:
+                raise RecallInsufficientCreditsError from exc
+            raise
 
     async def leave(self, bot_id: str) -> None:
         await self.request('POST', f'/bot/{bot_id}/leave_call/')

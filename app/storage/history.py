@@ -100,12 +100,14 @@ class HistoryQueue:
         await db.execute('INSERT INTO archive_outbox(owner_id,meeting_id,operation,payload) VALUES (?,?,?,?)',
                          (meta['owner_id'], meta['id'], operation, json.dumps(payload, ensure_ascii=False)))
 
-    async def enroll(self, db, sid, url, enrollment, replaces, created):
+    async def enroll(self, db, sid, url, enrollment, replaces, created, *, sequential=False):
         parent = await self.session(db, replaces) if replaces else None
         if replaces and not parent:
             return  # A legacy invitation has no archive scope or durable consent.
         if parent:
             meta = dict(parent, capture_from=None, capture_until=None, started_at=None, ended_at=None)
+            if sequential:
+                meta['sequential'] = True
         else:
             platform, public_url, external_id, room_key = meeting_identity(url)
             owner_id = str(enrollment.owner_id)
@@ -141,6 +143,8 @@ class HistoryQueue:
         if status.startswith(('in_call', 'recording_permission')) or status == 'active':
             if meta['started_at'] is None:
                 meta['started_at'] = now
+            if meta.get('sequential') and meta['capture_from'] is None:
+                meta['capture_from'] = now
         if status in ENDED:
             if meta['ended_at'] is None:
                 meta['ended_at'] = now
@@ -149,6 +153,8 @@ class HistoryQueue:
                 for row in await self.group(db, meta['owner_id'], meta['id']):
                     if row['id'] != sid and row['status'] not in ENDED and row['expires'] > now:
                         successor = json.loads(row['archive'])
+                        if successor.get('sequential'):
+                            continue
                         successor['capture_from'] = now
                         await self.save_meta(db, row['id'], successor)
                         break

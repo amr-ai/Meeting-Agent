@@ -117,8 +117,9 @@ def main(*, dashboard: bool = False) -> int:
             if public_health is None:
                 print('Starting public audio tunnel...', flush=True)
                 log = stack.enter_context((ROOT / 'data/meeting-tunnel.log').open('w', encoding='utf-8'))
+                inspection = ['--inspect=false'] if settings.recall_screenshare_available else []
                 process = subprocess.Popen([executable, 'http', f'http://127.0.0.1:{api_port}', '--url', settings.public_base_url,
-                    '--log', 'stdout', '--log-format', 'json', '--log-level', 'info'],
+                    '--log', 'stdout', '--log-format', 'json', '--log-level', 'info', *inspection],
                     cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
                 owned.append(process)
                 public_health = wait_ready(client, settings.public_base_url, process, 45, 'meeting-tunnel.log')

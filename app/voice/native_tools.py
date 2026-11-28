@@ -37,6 +37,7 @@ def native_tool_context(context: llm.ChatContext) -> llm.ChatContext:
             if (item.call_id == data['root'] + '_final'
                     or item.id == data.get('completed_output_id')):
                 items.append(item.model_copy(update={'call_id': data['root'],
+                    'output': '{"status":"superseded"}' if data.get('superseded') else item.output,
                     'reply_required': bool(data.get('reply')) and not data.get('image_question')}))
             # A progress update releases the SDK executor only. The provider's
             # NON_BLOCKING call stays open until its one real, correctly-bound result.

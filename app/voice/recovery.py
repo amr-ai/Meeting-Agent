@@ -11,7 +11,7 @@ import base64
 import logging
 
 from google.genai import types
-from livekit.agents import APIConnectionError
+from livekit.agents import APIConnectionError, llm
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
 
 from app.voice.native_tools import NATIVE_TOOL_REPLY, native_tool_context
@@ -101,6 +101,46 @@ class RecoveringRealtimeSession(RealtimeSession):
             return False
         self._native_tool_bindings[call_id] = binding
         return True
+
+    def send_native_tool_progress(self, call_id, name, progress):
+        binding = self._native_tool_bindings.get(call_id)
+        if (not binding or binding.get('progress_sent') or self._msg_ch.closed
+                or call_id not in self._open_call_ids or call_id in self._synthetic_call_ids
+                or self._opts.vertexai or self._opts.tool_behavior != types.Behavior.NON_BLOCKING):
+            return False
+        binding['progress_sent'] = True
+        self._send_client_event(types.LiveClientToolResponse(function_responses=[
+            types.FunctionResponse(id=call_id, name=name, will_continue=True,
+                                   scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+                                   response={'status': 'in_progress', 'instruction': progress}),
+        ]))
+        return True
+
+    def cancel_native_tool(self, call_id, name):
+        binding = self._native_tool_bindings.get(call_id)
+        if not binding:
+            return
+        if call_id not in self._open_call_ids or self._msg_ch.closed:
+            self._native_tool_bindings.pop(call_id, None)
+            return
+        # The async executor cancels without emitting its usual final pair.
+        # Close the original provider call silently through the same history path.
+        binding['reply'] = False
+        context = self._chat_ctx.copy()
+        final_id = call_id + '_final'
+        context.insert(llm.FunctionCall(name=name, call_id=final_id, arguments='{}',
+                                       extra={NATIVE_TOOL_REPLY: binding}))
+        context.insert(llm.FunctionCallOutput(name=name, call_id=final_id, output='{"status":"cancelled"}',
+                                             is_error=False, reply_required=False))
+        self._sync_chat_ctx(context)
+
+    def _send_client_event(self, event):
+        if isinstance(event, types.LiveClientToolResponse):
+            for response in event.function_responses or ():
+                binding = self._native_tool_bindings.get(response.id)
+                if binding and binding.get('progress_sent') and response.will_continue is None:
+                    response.will_continue = False
+        super()._send_client_event(event)
 
     def push_audio(self, frame):
         observer = getattr(self._realtime_model, 'audio_observer', None)
@@ -242,6 +282,13 @@ class RecoveringRealtimeModel(RealtimeModel):
 
     def register_native_tool(self, call_id, binding):
         return any(session.register_native_tool(call_id, binding) for session in self._sessions)
+
+    def send_native_tool_progress(self, call_id, name, progress):
+        return any(session.send_native_tool_progress(call_id, name, progress) for session in self._sessions)
+
+    def cancel_native_tool(self, call_id, name):
+        for session in self._sessions:
+            session.cancel_native_tool(call_id, name)
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
         session = RecoveringRealtimeSession(self)

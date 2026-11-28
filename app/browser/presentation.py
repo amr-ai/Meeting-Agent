@@ -28,6 +28,7 @@ class Viewport:
 @dataclass(eq=False)
 class Viewer:
     sid: UUID
+    remote: bool = False
     sent: int = -1
     credit: int = -1
     rendered: int = -1
@@ -44,18 +45,36 @@ class Presentation:
         self.viewers: list[Viewer] = []
         self.changing = False
         self.ended = False
+        self.remote_required = False
+        self.remote_generation = 0
 
     def notify(self):
         event, self.changed = self.changed, asyncio.Event()
         event.set()
 
-    def connect(self, sid):
-        if self.ended or len(self.viewers) >= MAX_VIEWERS:
+    def connect(self, sid, *, remote=False):
+        if self.ended or (remote and not self.remote_required):
             return None
-        viewer = Viewer(sid)
+        if remote:
+            for previous in tuple(self.viewers):
+                if previous.remote:
+                    self.disconnect(previous)
+        elif sum(not peer.remote for peer in self.viewers) >= MAX_VIEWERS:
+            return None
+        viewer = Viewer(sid, remote=remote)
         self.viewers.append(viewer)
         self.notify()
         return viewer
+
+    def require_remote(self, required):
+        if self.remote_required != required:
+            self.remote_required = required
+            self.remote_generation += 1
+            self.notify()
+        if not required:
+            for viewer in tuple(self.viewers):
+                if viewer.remote:
+                    self.disconnect(viewer)
 
     def disconnect(self, viewer):
         viewer.revoked = True
@@ -112,23 +131,25 @@ class Presentation:
     async def wait_rendered(self, version, *, seconds=ACK_SECONDS):
         if self.ended or self.changing:
             return {'status': 'superseded'}
-        if not self.viewers:
+        remote = self.remote_required
+        generation = self.remote_generation
+        if not remote and not self.viewers:
             return {'status': 'no_viewer'}
         started = time.perf_counter()
         try:
             async with asyncio.timeout(seconds):
                 while True:
                     frame = self.latest
-                    if self.ended or self.changing:
+                    if self.ended or self.changing or generation != self.remote_generation:
                         return {'status': 'superseded'}
                     if not frame.packet:
                         return {'status': 'unavailable'}
                     if frame.version != version:
                         return {'status': 'superseded'}
-                    if not self.viewers:
+                    designated = next((viewer for viewer in self.viewers if viewer.remote == remote), None)
+                    if designated is None and not remote:
                         return {'status': 'disconnected'}
-                    designated = self.viewers[0]
-                    if designated.rendered == frame.revision:
+                    if designated is not None and designated.rendered == frame.revision:
                         return {'status': 'rendered', 'revision': frame.revision, 'bytes': len(frame.packet),
                                 'capture_ms': round(frame.capture_ms, 2), 'publish_ms': round(frame.publish_ms, 2),
                                 'publish_to_ack_ms': round((designated.received_ack - frame.published) * 1000, 2),

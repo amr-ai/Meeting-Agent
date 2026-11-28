@@ -35,6 +35,7 @@ class BrowserCommand(BaseModel):
     version: str = Field(default='', pattern=r'^(?:[a-f0-9]{32}:\d+)?$', max_length=48)
     ref: str = Field(default='', pattern=r'^(?:(?:f\d+)*e\d+)?$', max_length=40)
     section: str = Field(default='', max_length=160)
+    link_text: str = Field(default='', max_length=240)
     url: str = Field(default='', max_length=2048)
     direction: Literal['up', 'down'] = 'down'
     pixels: int = Field(default=280, ge=1, le=1280, strict=True)
@@ -71,7 +72,7 @@ def page_evidence(browser, snapshot, section=''):
     evidence = '\n'.join(lines[start:end])
     links = []
     for item in snapshot.elements:
-        if not item.href or item.role != 'link':
+        if not item.href or item.href == '#' or item.role != 'link':
             continue
         try:
             url = browser.scope.authorize(urljoin(snapshot.url, item.href))
@@ -90,6 +91,7 @@ class BrowserVoiceController:
     def __init__(self, sessions, store, repository, presentations=None):
         self.sessions, self.store, self.repository = sessions, store, repository
         self.presentations = presentations
+        self.recall_shares = None
         self.locks = WeakValueDictionary()
         self.pending = {}
         self.cancelled = OrderedDict()
@@ -132,6 +134,9 @@ class BrowserVoiceController:
                 if current != canonical:
                     raise BrowserDenied('The browser meeting scope changed')
                 visual = command.action in VISUAL_ACTIONS
+                if (self.recall_shares is not None and (visual or command.action == 'read')
+                        and not self.recall_shares.browser_allowed(canonical, sid)):
+                    raise BrowserDenied('The authorized presenter controls the shared browser')
                 display = (self.presentations.channel(canonical) if self.presentations is not None
                            and (visual or command.action == 'read') else None)
                 if display is not None and visual:
@@ -139,6 +144,8 @@ class BrowserVoiceController:
                 try:
                     async with asyncio.timeout(48), database_request():
                         result = await self.action(canonical, project_id, demo, command)
+                        if result.get('status') == 'denied':
+                            return result
                         if display is not None and visual:
                             await self.capture(canonical, display, result)
                 except (asyncio.CancelledError, TimeoutError):
@@ -198,8 +205,8 @@ class BrowserVoiceController:
         action = command.action
         if action == 'open':
             browser = await self.sessions.open_voice(self.repository, canonical, project_id, demo,
-                                                     command.project_name, command.resource_key or None)
-            return {'page': page_evidence(browser, await browser.navigate(browser.scope.root))}
+                                                     command.project_name, command.resource_key or None, command.url)
+            return {'page': page_evidence(browser, await browser.navigate(command.url or browser.scope.root))}
         if action == 'close':
             await self.sessions.close_meeting(canonical)
             return {'closed': True}
@@ -208,11 +215,18 @@ class BrowserVoiceController:
             return {'page': page_evidence(browser, await browser.snapshot(), command.section)}
         if action == 'list_tabs':
             return {'version': browser.version, 'tabs': [asdict(tab) for tab in await browser.list_tabs()]}
-        if command.version != browser.version:
-            raise BrowserDenied('The browser view changed. Read the current page or tabs before acting.')
+        named_click = action == 'click' and bool(command.link_text) and not command.ref
+        current_view = action in {'scroll', 'back'} or named_click
+        if command.version != browser.version and (command.version or not current_view):
+            return {'status': 'denied', 'code': 'stale_view', 'version': browser.version,
+                    'error': 'The browser view changed. Read the current page or tabs before using a reference.'}
         if action in {'click', 'highlight', 'clear_highlight'} and not command.ref:
-            raise BrowserDenied('Choose a reference from the current page')
-        if action == 'click':
+            if not named_click:
+                return {'status': 'denied', 'code': 'missing_reference',
+                        'error': 'Choose a current reference or name a visible link to click.'}
+        if named_click:
+            snapshot = await browser.click_named(command.link_text)
+        elif action == 'click':
             snapshot = await browser.click(browser.revision, command.ref)
         elif action in {'highlight', 'clear_highlight'}:
             await browser.highlight(browser.revision, command.ref, clear=action == 'clear_highlight')

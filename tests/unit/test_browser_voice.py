@@ -4,7 +4,10 @@ from types import SimpleNamespace
 
 import httpx
 from google.genai import types
+from livekit import rtc
+from livekit.agents import llm
 from livekit.agents.llm import ToolContext, ToolResult
+from livekit.agents.voice import ModelSettings
 from livekit.plugins.google.realtime.realtime_api import RealtimeSession
 from livekit.plugins.google.utils import create_tools_config
 
@@ -36,8 +39,6 @@ async def test_browser_declaration_is_opt_in_and_has_only_typed_read_only_operat
             'list_tabs', 'open_tab', 'select_tab', 'close_tab', 'close',
         }
         assert 'version' in decl.parameters.properties and 'javascript' not in decl.parameters.properties
-
-
 async def test_browser_background_work_does_not_claim_a_new_turn_and_stop_cancels_on_server(settings):
     arrived, release = asyncio.Event(), asyncio.Event()
     calls, progress = [], []
@@ -116,4 +117,77 @@ async def test_pinned_native_transport_sends_stale_browser_result_with_original_
         assert replies[0].response['output'] == '{"status":"superseded"}'
     finally:
         await session.aclose()
+        await model.aclose()
+
+
+async def test_slow_browser_sends_native_progress_and_keeps_speech_independent(settings, monkeypatch):
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(RealtimeSession, '_main_task', idle)
+    monkeypatch.setattr('app.agent.parallel_tools.PROGRESS_DELAY_SECONDS', .01)
+    arrived, release, announced = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sent = []
+
+    def send(session, message):
+        if isinstance(message, types.LiveClientToolResponse):
+            sent.extend(message.function_responses)
+            if sent[-1].will_continue:
+                announced.set()
+
+    monkeypatch.setattr(RealtimeSession, '_send_client_event', send)
+
+    async def perform(request):
+        arrived.set()
+        await release.wait()
+        return httpx.Response(200, json={'status': 'ok', 'page': {'excerpt': 'Inspected evidence'}})
+
+    async def update(message, *, silent):
+        assert silent  # The SDK progress ID stays local. Gemini gets its original ID.
+
+    async def audio():
+        yield rtc.AudioFrame.create(24_000, 1, 240)
+
+    settings = settings.model_copy(update={'browser_presentation_enabled': True})
+    model = create_model(settings)
+    provider = model.session()
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(perform)) as http:
+            agent = make_agent(settings, http)
+            agent.native_tool_model = model
+            model.scoped_reply_current = lambda call: (call['epoch'] == agent.gate.epoch
+                and call['stop_serial'] == agent.gate.stop_serial and agent.gate.tools_allowed())
+            assert agent.gate.transcript('Adam, open the project GitHub')
+            source = llm.FunctionCall(call_id='browser-native', name='control_project_browser', arguments='{}')
+            provider._open_call_ids.add(source.call_id)
+            running = asyncio.create_task(agent.browser_tools.control_project_browser(
+                SimpleNamespace(function_call=source, update=update), 'open'))
+            await asyncio.wait_for(arrived.wait(), 1)
+            assert agent.gate.reply_held and not running.done()
+            await asyncio.wait_for(announced.wait(), 1)
+            assert sent[0].id == 'browser-native' and sent[0].will_continue
+            assert sent[0].scheduling == types.FunctionResponseScheduling.WHEN_IDLE
+            assert sent[0].response['status'] == 'in_progress' and not running.done()
+            assert len([frame async for frame in agent.realtime_audio_output_node(audio(), ModelSettings())]) == 1
+
+            new = 'Adam, can you hear me?'
+            assert agent.turns.transcribed(SimpleNamespace(item_id='new', transcript=new, is_final=True))
+            assert agent.gate.transcript(new)
+            assert len([frame async for frame in agent.realtime_audio_output_node(audio(), ModelSettings())]) == 1
+            assert not running.done()
+            release.set()
+            result = await running
+            assert result.output == {'status': 'superseded'}
+            provider._sync_chat_ctx(llm.ChatContext([
+                source,
+                source.model_copy(update={'call_id': source.call_id + '_final'}),
+                llm.FunctionCallOutput(name=source.name, call_id=source.call_id + '_final',
+                                       output='inspection complete', reply_required=False, is_error=False),
+            ]))
+            assert len(sent) == 2
+            assert sent[1].id == sent[0].id and sent[1].will_continue is False
+            assert sent[1].scheduling == types.FunctionResponseScheduling.SILENT
+            assert sent[1].response['output'] == '{"status":"superseded"}'
+    finally:
+        await provider.aclose()
         await model.aclose()

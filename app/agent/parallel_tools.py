@@ -6,6 +6,8 @@ from livekit.agents.llm import ToolResult
 
 from app.voice.native_tools import NATIVE_TOOL_REPLY
 
+PROGRESS_DELAY_SECONDS = 0.6
+
 
 class ParallelTools:
     def __init__(self, agent):
@@ -13,6 +15,7 @@ class ParallelTools:
         self.calls = {}
         self.inline = {}
         self.completion_serial = 0
+        self.progress_epoch = None
 
     def prune(self):
         # Keep active calls and a bounded window for late SDK notifications.
@@ -30,7 +33,7 @@ class ParallelTools:
         return suffix == '_final' or bool(re.fullmatch(r'_update_\d+', suffix))
 
     async def run(self, context, name, progress, work, *, silent=False, native_reply=False, same_turn=False,
-                  hold_reply=False):
+                  hold_reply=False, announce=False):
         agent = self.agent
         if not agent.gate.tools_allowed():
             return {'error': 'No addressed tool operation is authorized'}
@@ -59,10 +62,14 @@ class ParallelTools:
         hold = agent.gate.hold_reply() if hold_reply else None
         if hold is None:
             agent.turns.tool_completed(agent.gate.epoch)
+        timer = None
         try:
             # Public SDK API: first update releases the conversation; the remaining
             # coroutine belongs to the async-tool executor, not pending voice tasks.
             await context.update(progress, silent=True if native else silent)
+            if announce and native and getattr(model, 'send_native_tool_progress', None):
+                timer = asyncio.get_running_loop().call_later(
+                    PROGRESS_DELAY_SECONDS, self.announce_progress, record, call_id, progress, hold)
             result = await work()
             record['status'] = 'done'
             agent.telemetry.emit('parallel_tool_completed', operation=name)
@@ -93,6 +100,10 @@ class ParallelTools:
             return result
         except BaseException as error:
             record['status'] = 'cancelled_or_failed'
+            if native and isinstance(error, asyncio.CancelledError):
+                cancel = getattr(model, 'cancel_native_tool', None)
+                if cancel:
+                    cancel(call_id, name)
             if (native and not isinstance(error, asyncio.CancelledError)
                     and record['stop_serial'] == agent.gate.stop_serial and not agent.gate.silenced
                     and (not same_turn or record['epoch'] == agent.gate.epoch)):
@@ -105,11 +116,29 @@ class ParallelTools:
                 agent.turns.tool_serial += 1
             raise
         finally:
+            if timer is not None:
+                timer.cancel()
             if hold is not None:
                 agent.gate.release_reply(hold)
             self.completion_serial += 1
             record['completion_serial'] = self.completion_serial
             self.prune()
+
+    def announce_progress(self, record, call_id, progress, hold):
+        agent = self.agent
+        gate = agent.gate
+        epoch = record['epoch']
+        if (record['status'] != 'running' or epoch != gate.epoch
+                or record['stop_serial'] != gate.stop_serial or not gate.tools_allowed()):
+            return
+        if self.progress_epoch != epoch:
+            if not agent.native_tool_model.send_native_tool_progress(call_id, record['name'], progress):
+                return
+            self.progress_epoch = epoch
+            agent.turns.tool_completed(epoch)
+            agent.telemetry.emit('native_tool_progress_sent', operation=record['name'])
+        if hold is not None:
+            gate.release_reply(hold)
 
     def on_event(self, event):
         update = event.update

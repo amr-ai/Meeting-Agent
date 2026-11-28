@@ -16,9 +16,11 @@ from app.browser.sandbox import (
     BrowserDenied,
     BrowserError,
     Document,
+    PageAsset,
     PublicResolver,
     ResourceScope,
     fetch_document,
+    github_asset,
     public_url,
 )
 from app.browser.service import BrowserSessions, github_scope, resolve_project_github
@@ -62,6 +64,19 @@ async def test_resolver_rejects_every_mixed_public_private_answer(monkeypatch, i
     records.return_value = answer[:1]
     result = await PublicResolver().resolve('resource.example.com', 443)
     assert result[0]['host'] == '8.8.8.8' and result[0]['flags'] == socket.AI_NUMERICHOST
+
+
+def test_static_github_assets_have_a_separate_bounded_url_policy():
+    css = 'https://github.githubassets.com/assets/primer-deadbeef1111.css'
+    avatar = 'https://avatars.githubusercontent.com/u/123?s=60&v=4'
+    assert github_asset(css, 'stylesheet') == (css, 'text/css')
+    assert github_asset(avatar, 'image') == (avatar, 'raster')
+    assert github_asset(css, 'script') is None
+    assert github_asset(css.replace('.css', '.svg'), 'image') is None
+    assert github_asset(css.replace('github.githubassets.com', 'attacker.example'), 'stylesheet') is None
+    assert github_asset(css.replace('https://', 'https://private@'), 'stylesheet') is None
+    assert github_asset(css + '?token=example', 'stylesheet') is None
+    assert github_asset(avatar + '&other=1', 'image') is None
 
 
 @pytest.mark.parametrize('redirect', ['http://127.0.0.1/private', 'https://github.com/other/project'])
@@ -126,6 +141,7 @@ async def test_actual_mcp_semantics_click_scroll_tabs_capture_and_process_cleanu
 
     async with await asyncio.start_server(trap, '127.0.0.1', 0) as listener:
         port = listener.sockets[0].getsockname()[1]
+        stylesheet = 'https://github.githubassets.com/assets/primer-deadbeef1111.css'
 
         async def read(scope, url):
             requests.append(scope.authorize(url))
@@ -136,8 +152,12 @@ async def test_actual_mcp_semantics_click_scroll_tabs_capture_and_process_cleanu
                 <form method="post" action="{FIXTURE_URL}"><button>Submit form</button></form>
                 <script>fetch('http://127.0.0.1:{port}/script')</script>
                 <img src="http://127.0.0.1:{port}/pixel" alt="Trap image">
+                <link rel="stylesheet" href="{stylesheet}" crossorigin="anonymous">
+                <p id="css-probe">This content must be hidden by the approved stylesheet.</p>
             '''.encode()
-            return Document(url, FIXTURE_HTML + extra)
+            return Document(url, FIXTURE_HTML + extra, (
+                PageAsset(stylesheet, 'text/css', b'#css-probe { display: none; }'),
+            ))
 
         monkeypatch.setenv('MEETING_AGENT_BROWSER_TEST_SECRET', 'test-sentinel-that-must-not-be-inherited')
         browser = BrowserSession(ResourceScope(FIXTURE_URL), reader=read)
@@ -159,6 +179,7 @@ async def test_actual_mcp_semantics_click_scroll_tabs_capture_and_process_cleanu
             children = process_sample().keys() - baseline
             assert len(children) > 1
             assert first.title == 'Local project fixture' and 'Deterministic local' in first.semantic_text
+            assert 'This content must be hidden' not in first.semantic_text
             first = await browser.navigate(FIXTURE_URL)
             next_link = next(item for item in first.elements if item.text == 'Next document')
             misleading = next(item for item in first.elements if item.text.startswith('Untrusted label'))

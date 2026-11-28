@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+const mediaSource = fs.readFileSync('static/media.js','utf8').replace(/^import .*;\r?\n/gm,'')
+  .replace('export class AudioConnection','class AudioConnection');
+
 function setup(fetch = async () => { throw Error('Unexpected fetch'); }) {
   const timers = [];
   class Room {
@@ -19,9 +22,7 @@ function setup(fetch = async () => { throw Error('Unexpected fetch'); }) {
     document:{querySelector:() => ({})}, navigator:{mediaDevices:{}},
     setTimeout:fn => { timers.push(fn); return 1; }, clearTimeout:() => {},
     setInterval:() => 1, clearInterval:() => {}});
-  const code = fs.readFileSync('static/media.js','utf8').replace(/^import .*;\r?\n/gm,'')
-    .replace('export class AudioConnection','class AudioConnection');
-  vm.runInContext(code + '\nglobalThis.AudioConnection = AudioConnection;', context);
+  vm.runInContext(mediaSource + '\nglobalThis.AudioConnection = AudioConnection;', context);
   return {context, timers, connection:new context.AudioConnection('scoped-token', () => {})};
 }
 
@@ -156,4 +157,94 @@ test('the local demo starts playback and the microphone connection only after a 
   assert.deepEqual(calls,['playback','connect']);
   assert.equal(button.hidden,true);
   assert.equal(body.dataset.state,'connected');
+});
+
+test('agent output starts even when the SDK audio unlock rejects', async () => {
+  const {connection:c} = setup();
+  const stages = [];
+  c.onPlaybackState = stage => stages.push(stage);
+  c.room.startAudio = async () => { throw Error('SDK audio unlock rejected'); };
+  c.audio.play = async () => { c.audio.paused = false; };
+  c.audio.paused = true;
+  c.audio.muted = true;
+  const track = {attach:() => {}, detach:() => {}};
+  await c.attach(track);
+  assert.deepEqual(stages,['attached','playing']);
+  assert.equal(c.audio.muted,false);
+  assert.equal(c.audio.volume,1);
+});
+
+test('blocked playback retries on the same track without recapturing the microphone', async () => {
+  const {connection:c,timers} = setup();
+  let attempts = 0, attachments = 0;
+  c.room.startAudio = async () => {};
+  c.audio.paused = true;
+  c.audio.play = async () => {
+    if (++attempts === 1) throw Error('Initial autoplay denied');
+    c.audio.paused = false;
+  };
+  const published = [];
+  c.room.localParticipant.publishData = async (data, options) => {
+    published.push([options.topic, JSON.parse(Buffer.from(data)).stage]);
+  };
+  await c.attach({attach:() => { attachments++; }, detach:() => {}});
+  assert.equal(c.outputState,'blocked');
+  await timers.shift()();
+  assert.deepEqual(published,[
+    ['output-audio-health','attached'], ['output-audio-health','blocked'], ['output-audio-health','playing'],
+  ]);
+  assert.equal(attachments,1);
+  assert.equal(c.inputTrack,undefined);
+});
+
+test('Chromium plays and decodes the meeting bridge output element', async t => {
+  let chromium;
+  try { ({chromium} = require('playwright')); } catch { t.skip('Install the locked Playwright runtime'); return; }
+  const browser = await chromium.launch({channel:'chrome-for-testing', args:['--autoplay-policy=no-user-gesture-required']});
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<audio id="audio" autoplay muted></audio>');
+    await page.evaluate(source => {
+      window.Room = class {
+        localParticipant = {publishData:async () => {}};
+        async startAudio() { throw Error('Simulated SDK unlock failure'); }
+      };
+      window.AudioConnection = new Function(source + ';return AudioConnection;')();
+    }, mediaSource);
+    const result = await page.evaluate(async () => {
+      const source = new AudioContext();
+      const stream = source.createMediaStreamDestination();
+      const oscillator = source.createOscillator();
+      oscillator.connect(stream);
+      oscillator.start();
+      await source.resume();
+      const bridge = new window.AudioConnection('fixture', () => {});
+      await bridge.attach({
+        mediaStreamTrack:stream.stream.getAudioTracks()[0],
+        attach:element => { element.srcObject = stream.stream; },
+      });
+      const capture = source.createMediaStreamSource(bridge.audio.captureStream());
+      const signal = source.createAnalyser();
+      const sink = source.createGain();
+      sink.gain.value = 0;
+      capture.connect(signal).connect(sink).connect(source.destination);
+      const samples = new Float32Array(signal.fftSize);
+      let peak = 0;
+      for (let retry = 0; retry < 20 && peak < .1; retry++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        signal.getFloatTimeDomainData(samples);
+        peak = samples.reduce((value, sample) => Math.max(value, Math.abs(sample)), 0);
+      }
+      const outcome = {playing:bridge.outputState === 'playing', paused:bridge.audio.paused,
+        muted:bridge.audio.muted, peak};
+      await source.close();
+      return outcome;
+    });
+    assert.equal(result.playing,true);
+    assert.equal(result.paused,false);
+    assert.equal(result.muted,false);
+    assert.ok(result.peak > .1, 'decoded signal should reach the playing audio element');
+  } finally {
+    await browser.close();
+  }
 });

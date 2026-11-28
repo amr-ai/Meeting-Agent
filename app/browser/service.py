@@ -9,7 +9,6 @@ from app.browser.session import BrowserSession, Snapshot
 from app.meeting.chat.models import ENDED
 from app.meeting.project_api import resolve_named_project, resolve_project_resource
 
-
 def github_scope(project: dict | None, resource_key: str | None = None) -> ResourceScope:
     if not project:
         raise BrowserDenied('The project was not found in the owner catalog')
@@ -40,12 +39,15 @@ class BrowserSessions:
         self._lock = asyncio.Lock()
         self._closed = False
 
-    async def _session(self, canonical_id: UUID, scope: ResourceScope) -> BrowserSession:
+    async def _session(self, canonical_id: UUID, scope: ResourceScope, *, replace=False) -> BrowserSession:
         async with self._lock:
             if self._closed:
                 raise BrowserDenied('Browser sessions are shutting down')
             browser = self._sessions.get(canonical_id)
             if browser is not None and browser.stopped:
+                await browser.close()
+                browser = None
+            if browser is not None and browser.scope != scope and replace:
                 await browser.close()
                 browser = None
             if browser is None:
@@ -68,7 +70,7 @@ class BrowserSessions:
         return UUID(archive['id']), UUID(archive['project_id']) if archive['project_id'] else None, None
 
     async def open_voice(self, repository, canonical: UUID, project_id: UUID | None, demo_project: str | None,
-                         project_name: str, resource_key: str | None) -> BrowserSession:
+                         project_name: str, resource_key: str | None, url: str = '') -> BrowserSession:
         if demo_project:
             if project_name and project_name.casefold() != demo_project.casefold():
                 raise BrowserDenied('This local demo is bound to the configured project')
@@ -82,7 +84,9 @@ class BrowserSessions:
             if len(projects) != 1:
                 raise BrowserDenied('Please name the project to open')
             scope = github_scope(projects[0], resource_key)
-        return await self._session(canonical, scope)
+        if url:
+            scope.authorize(url)
+        return await self._session(canonical, scope, replace=bool(project_name or resource_key))
 
     def current(self, canonical: UUID) -> BrowserSession:
         browser = self._sessions.get(canonical)

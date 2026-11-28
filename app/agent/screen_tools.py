@@ -151,7 +151,7 @@ just because background visual context changed. Existing speech/chat tools remai
                 return {'error': 'Vision unavailable or queue outcome unknown. Check task status before repeating a public request.'}
         return await agent.parallel.run(context, 'research_screen_to_chat' if post else 'analyze_shared_screen',
             'Checking the requested screen independently; keep listening. Do not claim results or delivery yet.',
-            request, native_reply=True)
+            request, native_reply=True, announce=True)
 
     @function_tool(flags=ToolFlag.CANCELLABLE, on_duplicate='reject', duplicate_scope='name_and_args')
     async def analyze_shared_screen(self, context: RunContext, question: str, presenter: str = '',

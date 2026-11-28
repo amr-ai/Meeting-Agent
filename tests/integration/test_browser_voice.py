@@ -8,7 +8,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.browser.sandbox import Document
+from app.browser.sandbox import BrowserDenied, Document
+from app.browser.service import BrowserSessions
 from app.config.settings import ROOT
 from app.main import create_app
 from app.storage.history import Enrollment
@@ -20,6 +21,7 @@ HTML = b'''<!doctype html><title>Voice browser fixture</title><style>section{min
 <main><h1>Example repository</h1><button type="button">README</button><article>
 <h2>Project overview</h2><p>Grounded overview from the README.</p>
 <a href="#setup">Quick start (Windows)</a><a href="/example/fixture/next">Next document</a>
+<a href="#">Next document</a>
 <a href="http://127.0.0.1/private">Blocked address</a>
 <section id="setup"><h3>Quick start (Windows)</h3><p>Run the fixture locally.</p></section>
 <section><h3>Details</h3><p>Further inspected content.</p></section></article></main>'''
@@ -59,6 +61,26 @@ async def browser_action(client, headers, sid, action, **kwargs):
 async def test_default_browser_api_is_absent(settings):
     app = create_app(settings)
     assert all('/browser' not in path for path in app.openapi()['paths'])
+
+
+async def test_explicit_voice_project_switch_validates_the_new_scope_before_closing():
+    repo = SimpleNamespace(search_projects=AsyncMock(side_effect=lambda name: [{
+        'name': name, 'description': '', 'exact': True, 'links': [
+            {'type': 'github', 'key': 'repo', 'label': 'GitHub', 'url': f'https://github.com/example/{name}'},
+        ],
+    }]))
+    sessions = BrowserSessions()
+    canonical = uuid4()
+    try:
+        original = await sessions.open_voice(repo, canonical, None, None, 'fixture', None)
+        with pytest.raises(BrowserDenied, match='outside the registered'):
+            await sessions.open_voice(repo, canonical, None, None, 'second', None, ROOT_URL)
+        assert sessions.current(canonical) is original and not original.closed
+        current = await sessions.open_voice(repo, canonical, None, None, 'second', None)
+        assert original.closed and sessions.current(canonical) is current
+        assert current.scope.root == 'https://github.com/example/second'
+    finally:
+        await sessions.close()
 
 
 async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):
@@ -108,9 +130,10 @@ async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):
     start = next(link for link in read['links'] if link['url'].endswith('#setup'))
     selected = (await act('click', version=read['version'], ref=start['ref'], section='Quick start'))['page']
     assert selected['url'].endswith('#setup') and 'Run the fixture locally.' in selected['excerpt']
-    scrolled = (await act('scroll', version=selected['version'], pixels=180))['page']
+    # Relative movement follows the current view even when Gemini supplies no revision.
+    scrolled = (await act('scroll', pixels=180))['page']
     stale = await browser_action(client, headers, sid, 'back', version=selected['version'])
-    assert stale['status'] == 'denied'
+    assert stale['status'] == 'denied' and stale['code'] == 'stale_view'
     heading = next(item for item in scrolled['headings'] if item['text'] == 'Quick start (Windows)')
     highlight = (await act('highlight', version=scrolled['version'], ref=heading['ref']))['page']
     assert highlight['version'] != scrolled['version']
@@ -118,6 +141,9 @@ async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):
     clear = (await act('clear_highlight', version=highlight['version'], ref=heading['ref']))['page']
     back = (await act('back', version=clear['version']))['page']
     assert back['url'] == ROOT_URL
+    link = (await act('click', link_text='Next document'))['page']
+    assert link['url'] == ROOT_URL + '/next'
+    back = (await act('back'))['page']
     outside = await browser_action(client, headers, sid, 'navigate', version=back['version'],
                                    url='http://127.0.0.1/private')
     assert outside['status'] == 'denied'

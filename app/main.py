@@ -167,6 +167,7 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.browser_sessions = None
             app.state.browser_voice = None
             app.state.presentations = None
+            app.state.recall_shares = None
             if s.browser_mcp_enabled:
                 from app.browser.service import BrowserSessions
 
@@ -188,6 +189,12 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                     app.state.presentations = Presentations()
                 app.state.browser_voice = BrowserVoiceController(app.state.browser_sessions, app.state.store,
                                                                 app.state.archive_repository, app.state.presentations)
+                if s.recall_screenshare_available:
+                    from app.browser.recall_share import RecallScreenShares
+
+                    app.state.recall_shares = RecallScreenShares(s, app.state.store, app.state.browser_sessions,
+                        app.state.archive_repository, app.state.presentations, app.state.recall)
+                    app.state.browser_voice.recall_shares = app.state.recall_shares
             monitor = asyncio.create_task(supervise(app, s), name='meeting-supervisor')
             app.state.monitor = monitor
             monitor.add_done_callback(lambda task: _restart_supervisor(app, s, task))
@@ -204,6 +211,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await app.state.speech_archive.close()
                 if app.state.browser_voice is not None:
                     await app.state.browser_voice.close()
+                if app.state.recall_shares is not None:
+                    await app.state.recall_shares.close()
                 if app.state.presentations is not None:
                     app.state.presentations.close()
                 if app.state.browser_sessions is not None:
@@ -220,7 +229,9 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
     app.state.meeting_changes = asyncio.Lock()
     bridge_template = (ROOT / 'static/bridge/index.html').read_text(encoding='utf-8')
 
-    async def authorized(authorization: str = Header(default='')) -> None:
+    async def authorized(request: Request, authorization: str = Header(default='')) -> None:
+        if s.recall_screenshare_available:
+            require_loopback(request)
         if not hmac.compare_digest(authorization, 'Bearer ' + s.admin_api_key.get_secret_value()):
             raise HTTPException(401, 'Invalid API credentials')
 
@@ -250,6 +261,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 'protocol_version': 12 if s.screen_enabled else 10,
                 'screen_features': {'capture': s.screen_enabled, 'vision': s.screen_enabled and s.vision_enabled,
                                     'passive': s.screen_enabled and s.vision_enabled and s.vision_passive_enabled},
+                'browser_features': {'voice': s.browser_voice_available, 'preview': s.browser_presentation_available,
+                                     'share_to_meeting': s.recall_screenshare_available},
                 'dead_letter_events': failed[0]['count'], 'monitor_errors': app.state.monitor_errors}
 
     @app.get('/bridge', response_class=HTMLResponse)
@@ -690,6 +703,10 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             from app.browser.presentation_api import register_presentation
 
             register_presentation(app, s, authorized, local_dashboard, require_loopback, active_dashboard_sessions)
+        if s.recall_screenshare_available:
+            from app.browser.recall_share_api import register_recall_share
+
+            register_recall_share(app, authorized)
         if s.browser_voice_local_demo:
             from app.browser.sandbox import BrowserDenied
             from app.browser.service import resolve_project_github
@@ -713,9 +730,18 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
 async def end_meeting(app: FastAPI, meeting: dict) -> None:
     sid = meeting['id']
-    if meeting['bot_id'] and meeting['status'] not in {'left', 'done'}:
-        await app.state.recall.leave(meeting['bot_id'])
-    await app.state.store.update(sid, 'left')
+    shares = getattr(app.state, 'recall_shares', None)
+    ending_sid = UUID(sid) if shares is not None else None
+    if shares is not None:
+        shares.ending.add(ending_sid)
+        shares.end(ending_sid)
+    try:
+        if meeting['bot_id'] and meeting['status'] not in {'left', 'done'}:
+            await app.state.recall.leave(meeting['bot_id'])
+        await app.state.store.update(sid, 'left')
+    finally:
+        if shares is not None:
+            shares.ending.discard(ending_sid)
     if app.state.presentations is not None:
         app.state.presentations.disconnect_session(UUID(sid))
         await app.state.presentations.reap(app.state.store, app.state.browser_sessions,
@@ -756,6 +782,7 @@ async def supervise(app: FastAPI, s: Settings) -> None:
 
 async def supervise_once(app: FastAPI, s: Settings) -> None:
     store, recall, lk = app.state.store, app.state.recall, app.state.lk
+    shares = getattr(app.state, 'recall_shares', None)
     handoffs = await store.rows('''SELECT source.id,target.id AS replacement_id FROM meeting_invites AS invite
         JOIN meetings AS source ON source.id=invite.meeting_id
         JOIN meetings AS target ON target.id=invite.replacement_id
@@ -779,6 +806,8 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
         try:
             if m['status'] not in {'left', 'done'}:
                 if time.time() > m['expires']:
+                    if shares is not None:
+                        shares.end(UUID(sid))
                     if m['bot_id']:
                         await recall.leave(m['bot_id'])
                     await store.update(sid, 'left')
@@ -792,6 +821,8 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
                         current = await store.get(sid)
                         if not current or current['status'] != m['status']:
                             continue
+                        if shares is not None and status in ENDED:
+                            shares.end(UUID(sid))
                         if status in {'done', 'fatal'}:
                             await store.update(sid, 'done')
                             await lk.cleanup(sid)
@@ -832,6 +863,8 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
     await store.purge(s.retention_days)
     browsers = getattr(app.state, 'browser_sessions', None)
     if browsers is not None and s.supabase_owner_id is not None:
+        if shares is not None:
+            await shares.reap()
         presentations = getattr(app.state, 'presentations', None)
         if presentations is not None:
             await presentations.reap(store, browsers, s.supabase_owner_id)

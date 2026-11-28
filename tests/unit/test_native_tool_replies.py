@@ -77,6 +77,35 @@ def test_explicit_stop_keeps_native_result_silent():
     assert not ctx.items[-1].reply_required
 
 
+async def test_native_cancel_closes_progress_on_the_original_call_without_speech(settings, monkeypatch):
+    async def idle(self):
+        pass
+
+    sent = []
+    monkeypatch.setattr(RealtimeSession, '_main_task', idle)
+    monkeypatch.setattr(RealtimeSession, '_send_client_event', lambda self, event: sent.append(event))
+    model = create_model(settings)
+    provider = model.session()
+    try:
+        source = llm.FunctionCall(name='control_project_browser', call_id='cancel-me', arguments='{}')
+        provider._chat_ctx.insert(source)
+        provider._open_call_ids.add('cancel-me')
+        assert model.register_native_tool('cancel-me', {'root': 'cancel-me', 'reply': False})
+        assert model.send_native_tool_progress('cancel-me', source.name, 'Opening')
+        model.cancel_native_tool('cancel-me', source.name)
+        model.cancel_native_tool('cancel-me', source.name)
+        replies = [item.function_responses[0] for item in sent if isinstance(item, types.LiveClientToolResponse)]
+        assert len(replies) == 2
+        assert all(r.id == 'cancel-me' for r in replies)
+        assert replies[0].will_continue is True and replies[1].will_continue is False
+        assert replies[1].scheduling == types.FunctionResponseScheduling.SILENT
+        assert replies[1].response['output'] == '{"status":"cancelled"}'
+        assert provider.chat_ctx.items[-1].call_id == 'cancel-me'
+    finally:
+        await provider.aclose()
+        await model.aclose()
+
+
 async def test_real_sdk_async_executor_releases_work_without_synthetic_voice_reply():
     agent, events = agent_state()
     agent.gate.transcript('Khaled describe the screen')

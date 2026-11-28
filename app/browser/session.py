@@ -14,6 +14,7 @@ from uuid import uuid4
 from app.browser.mcp import VIEWPORT, PlaywrightMcp
 from app.browser.sandbox import (
     MAX_DOCUMENT_BYTES,
+    MAX_SESSION_ASSET_BYTES,
     BrowserDenied,
     BrowserError,
     Document,
@@ -118,6 +119,9 @@ class BrowserSession:
         self._temp = None
         self._mcp = None
         self._documents: dict[str, str] = {}
+        self._styles: dict[str, list[str]] = {}
+        self._assets = {}
+        self._asset_bytes = 0
         self._current: Snapshot | None = None
         self._revision = 0
         self._has_page = False
@@ -173,8 +177,20 @@ class BrowserSession:
                 filename = f'page-{len(self._documents)}.html'
                 (directory / filename).write_bytes(document.html)
                 self._documents[destination] = filename
+                styles = self._styles[destination] = []
+                for asset in document.assets:
+                    if asset.url not in self._assets:
+                        if self._asset_bytes + len(asset.body) > MAX_SESSION_ASSET_BYTES:
+                            continue
+                        asset_file = f'asset-{len(self._assets)}.bin'
+                        (directory / asset_file).write_bytes(asset.body)
+                        self._assets[asset.url] = {'file': asset_file, 'type': asset.media_type}
+                        self._asset_bytes += len(asset.body)
+                    if asset.media_type == 'text/css':
+                        styles.append(self._assets[asset.url]['file'])
                 manifest = directory / 'documents.tmp'
-                manifest.write_text(json.dumps(self._documents), encoding='utf-8')
+                manifest.write_text(json.dumps({'documents': self._documents, 'assets': self._assets,
+                                                'styles': self._styles}), encoding='utf-8')
                 manifest.replace(directory / 'documents.json')
         return f'{destination}#{fragment}' if fragment else destination
 
@@ -224,10 +240,32 @@ class BrowserSession:
         async with self._lock:
             return self._element(revision, ref)
 
+    async def click_named(self, label: str) -> Snapshot:
+        label = ' '.join(label.casefold().split())
+        if not label:
+            raise BrowserDenied('Name the visible link to open')
+        snapshot = await self.snapshot()
+        exact, partial = {}, {}
+        for element in snapshot.elements:
+            if element.role != 'link' or not element.href or element.href == '#':
+                continue
+            text = ' '.join(element.text.casefold().split())
+            if label not in text:
+                continue
+            try:
+                url = self.scope.authorize(urljoin(snapshot.url, element.href))
+            except BrowserDenied:
+                continue
+            (exact if label == text else partial).setdefault(url, element.ref)
+        matches = exact or partial
+        if len(matches) != 1:
+            raise BrowserDenied('Choose one approved link by its visible label from the current page')
+        return await self.click(snapshot.revision, next(iter(matches.values())))
+
     async def click(self, revision: int, ref: str) -> Snapshot:
         async with self._lock:
             element = self._element(revision, ref)
-            if element.role != 'link' or not element.href:
+            if element.role != 'link' or not element.href or element.href == '#':
                 raise BrowserDenied('Only links to approved documents or sections can be clicked')
             requested = self.scope.authorize(urljoin(self._current.url, element.href))
             if await self._prepare(requested) != requested:

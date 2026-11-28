@@ -1,11 +1,19 @@
 const viewport = document.querySelector('#viewport');
 const status = document.querySelector('#status');
 const session = new URLSearchParams(location.search).get('session');
+const remote = location.pathname === '/presentation/recall';
+const remotePath = /^\/ws\/presentation\/recall\/[a-f0-9-]{36}$/;
+const storageKey = 'recallPresentationSocket';
+let bootstrap = remote ? location.hash.slice(1) : '';
+if (remote && location.hash) {
+  history.replaceState(null, '', location.pathname);
+  sessionStorage.removeItem(storageKey);
+}
 const messages = {
   waiting: 'Waiting for the browser to open…', closed: 'Browser closed',
   unavailable: 'Browser preview unavailable', ended: 'Presentation ended',
 };
-let socket, timer, stopped = false, displayed, retry = 300;
+let socket, timer, stopped = false, displayed, retry = 300, failures = 0;
 
 function show(text) {
   status.textContent = text;
@@ -21,6 +29,10 @@ function clearImage() {
 
 function reconnect() {
   if (stopped) return;
+  if (remote && ++failures >= 10) {
+    endRemote();
+    return;
+  }
   clearTimeout(timer);
   timer = setTimeout(connect, retry);
   retry = Math.min(retry * 2, 5000);
@@ -28,33 +40,66 @@ function reconnect() {
 
 const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
 
+function endRemote() {
+  sessionStorage.removeItem(storageKey);
+  stopped = true;
+  clearImage();
+  show('Presentation ended or unavailable');
+}
+
+async function remoteTicket() {
+  if (bootstrap) {
+    const body = JSON.stringify({bootstrap});
+    bootstrap = '';
+    const response = await fetch('/api/presentation/recall/redeem', {
+      method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json'}, body,
+    });
+    if (!response.ok) return null;
+    const {socket: path} = await response.json();
+    if (remotePath.test(path)) sessionStorage.setItem(storageKey, path);
+  }
+  const path = sessionStorage.getItem(storageKey);
+  return path && remotePath.test(path) ? {socket: path} : null;
+}
+
 async function connect() {
   try {
-    const response = await fetch('/api/presentation/ticket', {
-      method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json', 'X-Meeting-Dashboard': '1'},
-      body: JSON.stringify({sid: session}),
-    });
-    if (stopped) return;
-    if (!response.ok) {
-      clearImage();
-      show(response.status === 409 ? 'Open the preview for a specific session.' : 'Waiting for an active session…');
-      reconnect();
-      return;
+    let ticket;
+    if (remote) {
+      ticket = await remoteTicket();
+      if (!ticket) {
+        endRemote();
+        return;
+      }
+    } else {
+      const response = await fetch('/api/presentation/ticket', {
+        method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json', 'X-Meeting-Dashboard': '1'},
+        body: JSON.stringify({sid: session}),
+      });
+      if (stopped) return;
+      if (!response.ok) {
+        clearImage();
+        show(response.status === 409 ? 'Open the preview for a specific session.' : 'Waiting for an active session…');
+        reconnect();
+        return;
+      }
+      ticket = await response.json();
     }
-    const {token, socket: path} = await response.json();
+    const {token, socket: path} = ticket;
     if (stopped) return;
     const url = new URL(path, location.origin);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const connection = socket = new WebSocket(url);
     connection.binaryType = 'arraybuffer';
     let ready = false, seen = -1;
-    connection.onopen = () => connection.send(JSON.stringify({type: 'auth', token}));
+    if (!remote) connection.onopen = () => connection.send(JSON.stringify({type: 'auth', token}));
     connection.onmessage = async event => {
       if (connection !== socket || stopped) return;
       if (typeof event.data === 'string') {
         const control = JSON.parse(event.data);
         if (control.type === 'ready') {
           ready = true;
+          failures = 0;
           retry = 300;
         } else if (ready && Number.isSafeInteger(control.revision) && control.revision > seen) {
           seen = control.revision;
@@ -96,7 +141,11 @@ async function connect() {
     connection.onclose = event => {
       if (connection !== socket || stopped) return;
       socket = undefined;
-      if (event.code === 4004 || event.code === 1008) {
+      if (remote && (event.code === 4004 || event.code === 1008)) {
+        endRemote();
+        return;
+      }
+      if (remote || event.code === 4004 || event.code === 1008) {
         clearImage();
       }
       show(event.code === 4004 ? 'Presentation ended' : 'Reconnecting…');

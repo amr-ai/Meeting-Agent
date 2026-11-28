@@ -33,6 +33,7 @@ from app.agent.gating import ResponseGate
 from app.agent.parallel_tools import ParallelTools
 from app.agent.persona_switch import PersonaSwitch
 from app.agent.personas import PERSONAS, persona_instructions
+from app.agent.recall_share_tools import RecallShareTools
 from app.agent.screen_tools import ScreenTools
 from app.agent.turns import VoiceTurns
 from app.agent.visual_replies import VisualReplies
@@ -97,6 +98,10 @@ def build_instructions(settings: Settings, mode: str, persona: str = 'khaled', *
         raise ValueError('Invalid voice mode')
     common = settings.prompt_path.read_text(encoding='utf-8')
     policy = (ROOT / 'prompts' / f'{mode}_policy.md').read_text(encoding='utf-8')
+    if mode == 'meeting' and not settings.recall_screenshare_available:
+        policy += ('\nIf asked to broadcast, immediately explain that you cannot start an outgoing screen '
+                   'share in this call. If the caller also requests a page operation, acknowledge the '
+                   'sharing limitation before doing the browser work.\n')
     return ((common + '\n' + policy).format(assistant_name=PERSONAS[persona].name)
             + persona_instructions(persona, fixed=fixed))
 
@@ -114,6 +119,7 @@ class MeetingAgent(Agent):
         self.screen_tools = ScreenTools(self) if mode == 'meeting' and settings.screen_enabled and settings.vision_enabled else None
         demo = mode == 'local' and settings.browser_voice_local_demo and settings.browser_voice_available
         self.browser_tools = BrowserTools(self) if settings.browser_voice_available and (mode == 'meeting' or demo) else None
+        self.recall_share_tools = RecallShareTools(self) if mode == 'meeting' and settings.recall_screenshare_available else None
         tools = self.chat_tools.functions.copy() if self.chat_tools else []
         instructions = build_instructions(settings, mode, persona or 'khaled', fixed=persona is not None)
         if mode == 'meeting' and not self.screen_tools:
@@ -126,6 +132,9 @@ class MeetingAgent(Agent):
         if self.browser_tools:
             tools.append(self.browser_tools.control_project_browser)
             instructions += '\n' + self.browser_tools.instructions
+        if self.recall_share_tools:
+            tools.extend(self.recall_share_tools.functions)
+            instructions += '\n' + self.recall_share_tools.instructions
         if demo:
             instructions += ('\nFor this explicitly enabled local demo the meeting wake-by-name behavior applies. '
                              'Wait for the caller to address you by name, then accept their follow-ups. '
@@ -159,6 +168,8 @@ class MeetingAgent(Agent):
             instructions += '\nScreen understanding is disabled in this call. Do not claim to see screen pixels.'
         if self.browser_tools:
             instructions += '\n' + self.browser_tools.instructions
+        if self.recall_share_tools:
+            instructions += '\n' + self.recall_share_tools.instructions
         return instructions
 
     @function_tool(on_duplicate='reject', duplicate_scope='name_and_args')
@@ -372,7 +383,8 @@ async def entrypoint(ctx: JobContext):
                    start_sensitivity=s.gemini_start_sensitivity,
                    followup_until_stop=s.meeting_followup_until_stop,
                    screen_enabled=s.screen_enabled, vision_enabled=s.vision_enabled,
-                   browser_voice_enabled=s.browser_voice_available and meeting_gate)
+                   browser_voice_enabled=s.browser_voice_available and meeting_gate,
+                   recall_screenshare_enabled=meta['mode'] == 'meeting' and s.recall_screenshare_available)
     # Also handles SDKs that skip a prewarm callback; keep trust-store work off-loop.
     await asyncio.to_thread(warm_network_runtime)
     async with httpx.AsyncClient(verify=tls_context()) as http:
@@ -432,9 +444,13 @@ async def entrypoint(ctx: JobContext):
 
         @ctx.room.on('data_received')
         def input_status(packet: rtc.DataPacket):
-            if (packet.topic == 'input-audio-health' and packet.participant is not None
-                    and packet.participant.identity == f'input-{sid}' and len(packet.data) <= 1024):
+            if (packet.participant is None or packet.participant.identity != f'input-{sid}'
+                    or len(packet.data) > 1024):
+                return
+            if packet.topic == 'input-audio-health':
                 input_health.browser(packet.data)
+            elif packet.topic == 'output-audio-health':
+                input_health.browser_output(packet.data)
 
         @session.on('user_state_changed')
         def user_state(event):

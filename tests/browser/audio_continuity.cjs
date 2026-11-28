@@ -133,3 +133,27 @@ test('renewed scoped bridge token survives reload without staying in URL', async
   }
   assert.deepEqual(tokens,['initial','renewed']);
 });
+
+test('the local demo starts playback and the microphone connection only after a click', async () => {
+  const calls = [];
+  let start;
+  const button = {hidden:true, addEventListener:(_event, handler) => { start = handler; }};
+  class AudioConnection {
+    room = {startAudio:async () => { calls.push('playback'); }};
+    async connect() { calls.push('connect'); }
+  }
+  const source = fs.readFileSync('static/bridge/bridge.js','utf8').replace(/^import .*;\r?\n/gm,'');
+  const location = {hash:'#local', pathname:'/bridge', search:'?persona=adam&mic=1'};
+  const body = {dataset:{}};
+  vm.runInNewContext(source, {AudioConnection,location,sessionStorage:{setItem:()=>{}},
+    history:{replaceState:()=>{location.hash='';}},
+    document:{body,querySelector:selector=>selector === '#demo-mic' ? button : {}},
+    window:{addEventListener:()=>{}}});
+  assert.equal(button.hidden,false);
+  assert.deepEqual(calls,[]);
+  start();
+  await Promise.resolve();
+  assert.deepEqual(calls,['playback','connect']);
+  assert.equal(button.hidden,true);
+  assert.equal(body.dataset.state,'connected');
+});

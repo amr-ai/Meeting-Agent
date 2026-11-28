@@ -2,6 +2,8 @@
 
 M2 adds a Python browser adapter to the FastAPI application's private state. It starts one isolated Chromium browser on demand per canonical meeting. It uses the existing owner-scoped project catalog and accepts public GitHub repository resources. It has no browser HTTP endpoint, dashboard controls, or voice-tool registration. `BROWSER_MCP_ENABLED` defaults to `false` and `BROWSER_HEADLESS` defaults to `true`.
 
+[M3 browser voice controls and the optional local microphone demo](BROWSER_VOICE.md) use this same adapter.
+
 ## Windows setup
 
 Use Python 3.13 and Node.js 22 or higher. From the repository root, with the existing virtual environment and Supabase catalog configured:

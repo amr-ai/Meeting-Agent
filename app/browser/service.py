@@ -36,6 +36,7 @@ class BrowserSessions:
     def __init__(self, *, headless: bool = True, reader=fetch_document):
         self._headless, self._reader = headless, reader
         self._sessions: dict[UUID, BrowserSession] = {}
+        self.demos: dict[UUID, str] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -53,6 +54,41 @@ class BrowserSessions:
             elif browser.scope != scope:
                 raise BrowserDenied('Close the current resource before authorizing another one in this meeting')
             return browser
+
+    async def voice_scope(self, store, repository, sid: UUID):
+        meeting = await store.get(str(sid))
+        if (repository is None or not meeting or meeting['status'] in ENDED
+                or meeting['expires'] <= time.time()):
+            raise BrowserDenied('This session has no active owner-scoped browser access')
+        if meeting['mode'] == 'local' and sid in self.demos:
+            return sid, None, self.demos[sid]
+        archive = await store.archive_info(str(sid))
+        if meeting['mode'] != 'meeting' or not archive or archive['owner_id'] != str(repository.owner_id):
+            raise BrowserDenied('This session has no active owner-scoped browser access')
+        return UUID(archive['id']), UUID(archive['project_id']) if archive['project_id'] else None, None
+
+    async def open_voice(self, repository, canonical: UUID, project_id: UUID | None, demo_project: str | None,
+                         project_name: str, resource_key: str | None) -> BrowserSession:
+        if demo_project:
+            if project_name and project_name.casefold() != demo_project.casefold():
+                raise BrowserDenied('This local demo is bound to the configured project')
+            project_name = demo_project
+        if project_name:
+            scope = await resolve_project_github(repository, project_name, resource_key)
+        elif project_id:
+            scope = github_scope(await repository.project(project_id), resource_key)
+        else:
+            projects = await repository.projects()
+            if len(projects) != 1:
+                raise BrowserDenied('Please name the project to open')
+            scope = github_scope(projects[0], resource_key)
+        return await self._session(canonical, scope)
+
+    def current(self, canonical: UUID) -> BrowserSession:
+        browser = self._sessions.get(canonical)
+        if browser is None or browser.stopped:
+            raise BrowserDenied('Open a project GitHub resource first')
+        return browser
 
     async def open_for_meeting(self, store, repository, sid: str, *, project_id: UUID | None = None,
                                resource_key: str | None = None) -> tuple[BrowserSession, Snapshot]:
@@ -76,9 +112,13 @@ class BrowserSessions:
 
     async def reap(self, store, owner_id: UUID) -> None:
         now = time.time()
-        for canonical in tuple(self._sessions):
-            group = await store.archive_group(str(owner_id), str(canonical))
-            if not any(row['status'] not in ENDED and row['expires'] > now for row in group):
+        for canonical in self._sessions.keys() | self.demos.keys():
+            if canonical in self.demos:
+                group = [await store.get(str(canonical))]
+            else:
+                group = await store.archive_group(str(owner_id), str(canonical))
+            if not any(row and row['status'] not in ENDED and row['expires'] > now for row in group):
+                self.demos.pop(canonical, None)
                 await self.close_meeting(canonical)
 
     async def close(self) -> None:
@@ -86,4 +126,5 @@ class BrowserSessions:
             self._closed = True
             browsers = tuple(self._sessions.values())
             self._sessions.clear()
+            self.demos.clear()
         await asyncio.gather(*(browser.close() for browser in browsers))

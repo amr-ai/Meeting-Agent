@@ -148,6 +148,10 @@ class RecoveringRealtimeSession(RealtimeSession):
             if binding is None and root.endswith('_final'):
                 binding = self._native_tool_bindings.get(root[:-6])
             if item.type == 'function_call' and binding:
+                is_current = getattr(self._realtime_model, 'scoped_reply_current', None)
+                if binding.get('same_turn') and (is_current is None or not is_current(binding)):
+                    binding['reply'] = False
+                    binding['superseded'] = True
                 item = item.model_copy(update={'extra': {**item.extra, NATIVE_TOOL_REPLY: binding}})
             items.append(item)
         annotated = type(chat_ctx)(items)

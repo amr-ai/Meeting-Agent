@@ -29,18 +29,20 @@ class ParallelTools:
         suffix = update_id.removeprefix(call_id)
         return suffix == '_final' or bool(re.fullmatch(r'_update_\d+', suffix))
 
-    async def run(self, context, name, progress, work, *, silent=False, native_reply=False):
+    async def run(self, context, name, progress, work, *, silent=False, native_reply=False, same_turn=False):
         agent = self.agent
         if not agent.gate.tools_allowed():
             return {'error': 'No addressed tool operation is authorized'}
         call_id = context.function_call.call_id
         self.prune()
         record = {'name': name, 'status': 'running', 'stop_serial': agent.gate.stop_serial,
-                  'epoch': agent.gate.epoch}
+                  'epoch': agent.gate.epoch, 'same_turn': same_turn}
         self.calls[call_id] = record
         native = native_reply and getattr(agent, 'native_tool_replies', False)
         binding = {'root': call_id, 'reply': False, 'stop_serial': agent.gate.stop_serial,
                    'epoch': agent.gate.epoch}
+        if same_turn:
+            binding['same_turn'] = True
         model = getattr(agent, 'native_tool_model', None)
         if native and model is not None:
             native = model.register_native_tool(call_id, binding)
@@ -50,6 +52,7 @@ class ParallelTools:
             if not hasattr(context.function_call, 'extra'):
                 context.function_call.extra = {}
             context.function_call.extra[NATIVE_TOOL_REPLY] = binding
+        record['native'] = native
         # This is the original addressed turn's acknowledgment, not a stale result.
         agent.turns.tool_started()
         agent.turns.tool_completed(agent.gate.epoch)
@@ -60,8 +63,12 @@ class ParallelTools:
             result = await work()
             record['status'] = 'done'
             agent.telemetry.emit('parallel_tool_completed', operation=name)
-            if record['stop_serial'] != agent.gate.stop_serial or agent.gate.silenced:
+            if (record['stop_serial'] != agent.gate.stop_serial or agent.gate.silenced
+                    or same_turn and record['epoch'] != agent.gate.epoch):
                 # Keep the result in context, but don't restart speech after "stop".
+                if same_turn:
+                    binding['superseded'] = True
+                    return ToolResult({'status': 'superseded'}, reply_required=False)
                 return ToolResult(result.output if isinstance(result, ToolResult) else result, reply_required=False)
             if native:
                 if record['epoch'] != agent.gate.epoch:
@@ -70,7 +77,10 @@ class ParallelTools:
                     binding.pop('image_question', None)
                 binding['reply'] = not isinstance(result, ToolResult) or result.reply_required
                 if binding['reply']:
-                    agent.gate.authorize_background_reply()
+                    if same_turn:
+                        agent.gate.rearm_tool_reply(record['epoch'])
+                    else:
+                        agent.gate.authorize_background_reply()
                     agent.turns.awaiting_tool_reply = True
                     agent.turns.tool_serial += 1
                     agent.telemetry.emit('native_tool_reply_ready', operation=name)
@@ -81,9 +91,13 @@ class ParallelTools:
         except BaseException as error:
             record['status'] = 'cancelled_or_failed'
             if (native and not isinstance(error, asyncio.CancelledError)
-                    and record['stop_serial'] == agent.gate.stop_serial and not agent.gate.silenced):
+                    and record['stop_serial'] == agent.gate.stop_serial and not agent.gate.silenced
+                    and (not same_turn or record['epoch'] == agent.gate.epoch)):
                 binding['reply'] = True
-                agent.gate.authorize_background_reply()
+                if same_turn:
+                    agent.gate.rearm_tool_reply(record['epoch'])
+                else:
+                    agent.gate.authorize_background_reply()
                 agent.turns.awaiting_tool_reply = True
                 agent.turns.tool_serial += 1
             raise
@@ -113,6 +127,8 @@ class ParallelTools:
         for call_id, record in self.calls.items():
             if record['stop_serial'] != gate.stop_serial:
                 continue
+            if record.get('same_turn') and (record['epoch'] != gate.epoch or record.get('native')):
+                continue
             seen = record.setdefault('reply_updates', set())
             fresh = {entry for entry in update.update_ids
                      if self.matches_update(call_id, entry) and entry not in seen}
@@ -122,7 +138,10 @@ class ParallelTools:
         if not records:
             self.agent.telemetry.emit('parallel_reply_ignored', reason='unknown_stale_or_duplicate_update')
             return
-        gate.authorize_background_reply()
+        if all(record.get('same_turn') for record in records):
+            gate.rearm_tool_reply(gate.epoch)
+        else:
+            gate.authorize_background_reply()
         self.agent.turns.awaiting_tool_reply = True
         self.agent.turns.tool_serial += 1
         self.agent.telemetry.emit('parallel_result_reply_scheduled', tasks=len(records))

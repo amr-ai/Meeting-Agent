@@ -58,6 +58,11 @@ class ChatToolRequest(BaseModel):
     idempotency_key: str = Field(default='', max_length=180)
 
 
+class BrowserDemoRequest(BaseModel):
+    model_config = {'extra': 'forbid', 'str_strip_whitespace': True}
+    project_name: str = Field(min_length=1, max_length=160)
+
+
 class FrameReference(BaseModel):
     model_config = {'extra': 'forbid'}
     stream_id: str = Field(max_length=128)
@@ -119,7 +124,7 @@ class BridgeLatencyRequest(BridgeRequest):
 
 
 def create_app(settings: Settings | None = None, livekit=None, recall=None, chat_responder=None,
-               vision_provider=None) -> FastAPI:
+               vision_provider=None, *, archive_writes=True) -> FastAPI:
     s = settings or Settings()
     instance_id = uuid4().hex
 
@@ -160,6 +165,7 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.screen_workflow = ScreenWorkflow(app.state.screens, app.state.vision, s)
             app.state.archive_repository = None
             app.state.browser_sessions = None
+            app.state.browser_voice = None
             if s.browser_mcp_enabled:
                 from app.browser.service import BrowserSessions
 
@@ -169,8 +175,14 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 repository = PostgresRepository(s.supabase_db_dsn.get_secret_value(), s.supabase_owner_id)
                 await repository.open()
                 app.state.archive_repository = repository
-                archive_sync = ArchiveSync(app.state.store, repository)
-                archive_sync.start()
+                if archive_writes:
+                    archive_sync = ArchiveSync(app.state.store, repository)
+                    archive_sync.start()
+            if s.browser_voice_available:
+                from app.browser.voice_api import BrowserVoiceController
+
+                app.state.browser_voice = BrowserVoiceController(app.state.browser_sessions, app.state.store,
+                                                                app.state.archive_repository)
             monitor = asyncio.create_task(supervise(app, s), name='meeting-supervisor')
             app.state.monitor = monitor
             monitor.add_done_callback(lambda task: _restart_supervisor(app, s, task))
@@ -185,10 +197,13 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await app.state.vision.close()
                 await app.state.screens.close()
                 await app.state.speech_archive.close()
+                if app.state.browser_voice is not None:
+                    await app.state.browser_voice.close()
                 if app.state.browser_sessions is not None:
                     await app.state.browser_sessions.close()
                 if archive_sync:
                     await archive_sync.close()
+                if app.state.archive_repository is not None:
                     await app.state.archive_repository.close()
                 await app.state.lk.close()
                 await app.state.store.close()
@@ -295,11 +310,14 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             raise HTTPException(502, 'Meeting creation failed; inspect provider before retrying an ambiguous timeout') from None
         return {'session_id': sid, 'bot_id': bot['id']}
 
-    async def local_dashboard(request: Request) -> None:
+    def require_loopback(request: Request) -> None:
         local_hosts = {'localhost', '127.0.0.1', '::1'}
         if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
                 or any(key in request.headers for key in ('forwarded', 'x-forwarded-for', 'x-forwarded-host'))):
             raise HTTPException(404, 'Dashboard is available on this computer')
+
+    async def local_dashboard(request: Request) -> None:
+        require_loopback(request)
         if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and (
                 request.headers.get('origin') != str(request.base_url).rstrip('/')
                 or request.headers.get('x-meeting-dashboard') != '1'):
@@ -521,14 +539,17 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 'max_ms': max(values) if values else None, 'turns': rows}
 
     @app.post('/api/bridge/session')
-    async def bridge_session(body: BridgeRequest):
+    async def bridge_session(body: BridgeRequest, request: Request):
         try:
             sid = verify_bridge(body.token, s)
         except (jwt.PyJWTError, ValueError):
             raise HTTPException(401, 'Invalid or expired bridge session') from None
         m = await meeting(sid)
         if m['mode'] != 'meeting':
-            raise HTTPException(403, 'The voice bridge requires a meeting session')
+            if (not s.browser_voice_available or not s.browser_voice_local_demo
+                    or UUID(sid) not in app.state.browser_sessions.demos):
+                raise HTTPException(403, 'The voice bridge requires a meeting session')
+            require_loopback(request)
         if m['status'] in {'left', 'done', 'failed'} or time.time() > m['expires']:
             raise HTTPException(410, 'Session has ended')
         await app.state.lk.ensure(m)
@@ -654,6 +675,26 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.screens.disconnect(sid, connection)
 
     register_project_routes(app, local_dashboard, authorized)
+    if s.browser_voice_available:
+        from app.browser.voice_api import register_browser_voice_routes
+
+        register_browser_voice_routes(app, authorized)
+        if s.browser_voice_local_demo:
+            from app.browser.sandbox import BrowserDenied
+            from app.browser.service import resolve_project_github
+
+            @app.post('/api/browser-demo/session', dependencies=[Depends(authorized)], status_code=201)
+            async def browser_demo(body: BrowserDemoRequest, request: Request):
+                require_loopback(request)
+                try:
+                    async with database_request():
+                        await resolve_project_github(app.state.archive_repository, body.project_name)
+                except BrowserDenied as exc:
+                    raise HTTPException(409, str(exc)) from None
+                sid = uuid4()
+                await app.state.store.create(str(sid), 'local', 900, persona='adam')
+                app.state.browser_sessions.demos[sid] = body.project_name
+                return {'session_id': str(sid), 'bridge_path': '/bridge?persona=adam&mic=1#' + sign_bridge(str(sid), s)}
     app.mount('/static', StaticFiles(directory=ROOT / 'static'), name='static')
     app.mount('/avatars', StaticFiles(directory=ROOT / 'avatars'), name='avatars')
     return app
@@ -664,6 +705,8 @@ async def end_meeting(app: FastAPI, meeting: dict) -> None:
     if meeting['bot_id'] and meeting['status'] not in {'left', 'done'}:
         await app.state.recall.leave(meeting['bot_id'])
     await app.state.store.update(sid, 'left')
+    if app.state.browser_voice is not None:
+        await app.state.browser_voice.end_session(UUID(sid))
     app.state.vision.cancel_session(sid)
     app.state.screens.invalidate(sid)
     await app.state.lk.cleanup(sid)

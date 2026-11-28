@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     supabase_retention_days: int = Field(default=30, ge=0, le=36500)
     browser_mcp_enabled: bool = False
     browser_headless: bool = True
+    browser_voice_enabled: bool = False
+    browser_voice_local_demo: bool = False
     bridge_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     session_max_seconds: int = Field(default=7200, ge=600, le=14400)
     event_queue_size: int = Field(default=256, ge=1)
@@ -95,6 +97,10 @@ class Settings(BaseSettings):
     chat_participant_per_minute: int = Field(default=3, ge=1, le=10)
     chat_send_per_minute: int = Field(default=20, ge=1, le=60)
     chat_send_interval_seconds: float = Field(default=1, ge=0, le=10)
+
+    @property
+    def browser_voice_available(self) -> bool:
+        return self.browser_mcp_enabled and self.browser_voice_enabled and self.supabase_persistence_enabled
 
     @model_validator(mode='after')
     def persistence_configuration(self):

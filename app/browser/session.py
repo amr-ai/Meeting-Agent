@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urldefrag, urljoin
+from uuid import uuid4
 
 from app.browser.mcp import VIEWPORT, PlaywrightMcp
 from app.browser.sandbox import (
@@ -110,6 +111,7 @@ class BrowserSession:
     def __init__(self, scope: ResourceScope, *, headless: bool = True,
                  reader: Callable[[ResourceScope, str], Awaitable[Document]] = fetch_document):
         self.scope = scope
+        self.identity = uuid4().hex
         self.headless = headless
         self._reader = reader
         self._lock = asyncio.Lock()
@@ -124,6 +126,14 @@ class BrowserSession:
     @property
     def stopped(self) -> bool:
         return self.closed or (self._mcp is not None and self._mcp.stopped)
+
+    @property
+    def version(self) -> str:
+        return f'{self.identity}:{self._revision}'
+
+    @property
+    def revision(self) -> int:
+        return self._revision
 
     def _transport(self) -> PlaywrightMcp:
         if self.closed:
@@ -233,9 +243,10 @@ class BrowserSession:
                 if unquote(fragment) not in anchors.ids and 'user-content-' + unquote(fragment) in anchors.ids:
                     github_anchor = self.scope.authorize(f'{document}#user-content-{fragment}')
             self._invalidate()
-            await self._call('browser_click', {'target': ref})
             if github_anchor:
                 await self._call('browser_navigate', {'url': github_anchor})
+            else:
+                await self._call('browser_click', {'target': ref})
             return await self._snapshot()
 
     async def scroll(self, direction: str, pixels: int = 560) -> int:

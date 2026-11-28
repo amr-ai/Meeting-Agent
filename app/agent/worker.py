@@ -27,6 +27,7 @@ from livekit.agents.voice import ModelSettings
 from livekit.plugins import google
 
 from app._tasks import spawn
+from app.agent.browser_tools import BrowserTools
 from app.agent.chat_tools import VoiceChatTools
 from app.agent.gating import ResponseGate
 from app.agent.parallel_tools import ParallelTools
@@ -111,6 +112,8 @@ class MeetingAgent(Agent):
                  http: httpx.AsyncClient, sid: str, mode: str, *, persona: str | None = None):
         self.chat_tools = VoiceChatTools(self) if mode == 'meeting' else None
         self.screen_tools = ScreenTools(self) if mode == 'meeting' and settings.screen_enabled and settings.vision_enabled else None
+        demo = mode == 'local' and settings.browser_voice_local_demo and settings.browser_voice_available
+        self.browser_tools = BrowserTools(self) if settings.browser_voice_available and (mode == 'meeting' or demo) else None
         tools = self.chat_tools.functions.copy() if self.chat_tools else []
         instructions = build_instructions(settings, mode, persona or 'khaled', fixed=persona is not None)
         if mode == 'meeting' and not self.screen_tools:
@@ -120,6 +123,13 @@ class MeetingAgent(Agent):
         if self.screen_tools:
             tools.extend(self.screen_tools.functions)
             instructions += '\n' + self.screen_tools.instructions
+        if self.browser_tools:
+            tools.append(self.browser_tools.control_project_browser)
+            instructions += '\n' + self.browser_tools.instructions
+        if demo:
+            instructions += ('\nFor this explicitly enabled local demo the meeting wake-by-name behavior applies. '
+                             'Wait for the caller to address you by name, then accept their follow-ups. '
+                             'After stop, listen silently until addressed by name again.')
         super().__init__(instructions=instructions, tools=tools)
         self.settings, self.gate, self.telemetry, self.http, self.sid = settings, gate, telemetry, http, sid
         self.search_workflow = SearchWorkflow(http, settings.tavily_api_key.get_secret_value())
@@ -147,6 +157,8 @@ class MeetingAgent(Agent):
             instructions += '\n' + self.screen_tools.instructions
         elif self.mode == 'meeting':
             instructions += '\nScreen understanding is disabled in this call. Do not claim to see screen pixels.'
+        if self.browser_tools:
+            instructions += '\n' + self.browser_tools.instructions
         return instructions
 
     @function_tool(on_duplicate='reject', duplicate_scope='name_and_args')
@@ -166,7 +178,9 @@ class MeetingAgent(Agent):
     def stop_speech(self) -> None:
         interrupt_started = time.monotonic()
         self.gate.silence()
-        # Voice silence is not task cancellation; durable/async jobs keep running.
+        if browser_tools := getattr(self, 'browser_tools', None):
+            browser_tools.cancel()
+        # Durable jobs keep running when the caller stops speech.
         try:
             self.session.interrupt(force=True)
         except RuntimeError:
@@ -339,9 +353,11 @@ async def entrypoint(ctx: JobContext):
     if not s.google_api_key.get_secret_value():
         raise ValueError('GOOGLE_API_KEY is required for the voice worker')
     sid = str(UUID(meta['session_id']))
-    gate = ResponseGate(s.wake_names, local=meta['mode'] == 'local',
-                        followup_seconds=s.meeting_followup_seconds if meta['mode'] == 'meeting' else 0,
-                        followup_until_stop=s.meeting_followup_until_stop and meta['mode'] == 'meeting',
+    meeting_gate = (meta['mode'] == 'meeting' or
+                    s.browser_voice_available and s.browser_voice_local_demo and meta['mode'] == 'local')
+    gate = ResponseGate(s.wake_names, local=not meeting_gate,
+                        followup_seconds=s.meeting_followup_seconds if meeting_gate else 0,
+                        followup_until_stop=s.meeting_followup_until_stop and meeting_gate,
                         decision_timeout=s.turn_decision_seconds,
                         permit_seconds=s.turn_permit_seconds)
     telemetry = Telemetry(sid, s.latency_path)
@@ -352,13 +368,16 @@ async def entrypoint(ctx: JobContext):
                    silence_duration_ms=s.gemini_silence_duration_ms,
                    start_sensitivity=s.gemini_start_sensitivity,
                    followup_until_stop=s.meeting_followup_until_stop,
-                   screen_enabled=s.screen_enabled, vision_enabled=s.vision_enabled)
+                   screen_enabled=s.screen_enabled, vision_enabled=s.vision_enabled,
+                   browser_voice_enabled=s.browser_voice_available and meeting_gate)
     # Also handles SDKs that skip a prewarm callback; keep trust-store work off-loop.
     await asyncio.to_thread(warm_network_runtime)
     async with httpx.AsyncClient(verify=tls_context()) as http:
         agent = MeetingAgent(s, gate, telemetry, http, sid, meta['mode'], persona=meta.get('persona'))
         model = create_model(s)
         agent.native_tool_model = model
+        model.scoped_reply_current = lambda binding: (gate.epoch == binding['epoch']
+            and gate.stop_serial == binding['stop_serial'] and gate.tools_allowed())
         session = create_session(model)
         link = MeetingLink(agent, http, s, sid, telemetry)
         agent.meeting_link = link
@@ -532,6 +551,8 @@ async def entrypoint(ctx: JobContext):
                     'Screen understanding disabled in this call; no screen pixels are supplied to the agent.')
             await stopped.wait()
         finally:
+            if agent.browser_tools:
+                await agent.browser_tools.close()
             await visual_replies.close()
             await session.aclose()
             await link.close()

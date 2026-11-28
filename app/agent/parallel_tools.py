@@ -29,7 +29,8 @@ class ParallelTools:
         suffix = update_id.removeprefix(call_id)
         return suffix == '_final' or bool(re.fullmatch(r'_update_\d+', suffix))
 
-    async def run(self, context, name, progress, work, *, silent=False, native_reply=False, same_turn=False):
+    async def run(self, context, name, progress, work, *, silent=False, native_reply=False, same_turn=False,
+                  hold_reply=False):
         agent = self.agent
         if not agent.gate.tools_allowed():
             return {'error': 'No addressed tool operation is authorized'}
@@ -55,7 +56,9 @@ class ParallelTools:
         record['native'] = native
         # This is the original addressed turn's acknowledgment, not a stale result.
         agent.turns.tool_started()
-        agent.turns.tool_completed(agent.gate.epoch)
+        hold = agent.gate.hold_reply() if hold_reply else None
+        if hold is None:
+            agent.turns.tool_completed(agent.gate.epoch)
         try:
             # Public SDK API: first update releases the conversation; the remaining
             # coroutine belongs to the async-tool executor, not pending voice tasks.
@@ -102,6 +105,8 @@ class ParallelTools:
                 agent.turns.tool_serial += 1
             raise
         finally:
+            if hold is not None:
+                agent.gate.release_reply(hold)
             self.completion_serial += 1
             record['completion_serial'] = self.completion_serial
             self.prune()

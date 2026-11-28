@@ -23,6 +23,8 @@ HEAD = re.compile(r'^\s*- heading\b')
 LEVEL = re.compile(r'\[level=(\d+)\]')
 ARTICLE = re.compile(r'^(\s*)- article\b')
 README_LABEL = re.compile(r'^\s*- (?:heading|tab|button|generic|link) ["\']?README\b', re.IGNORECASE)
+VISUAL_ACTIONS = frozenset({'open', 'click', 'scroll', 'highlight', 'clear_highlight', 'navigate', 'back',
+                            'open_tab', 'select_tab', 'close_tab', 'close'})
 
 
 class BrowserCommand(BaseModel):
@@ -85,8 +87,9 @@ def page_evidence(browser, snapshot, section=''):
 
 
 class BrowserVoiceController:
-    def __init__(self, sessions, store, repository):
+    def __init__(self, sessions, store, repository, presentations=None):
         self.sessions, self.store, self.repository = sessions, store, repository
+        self.presentations = presentations
         self.locks = WeakValueDictionary()
         self.pending = {}
         self.cancelled = OrderedDict()
@@ -128,13 +131,44 @@ class BrowserVoiceController:
                 current, project_id, demo = await self.sessions.voice_scope(self.store, self.repository, sid)
                 if current != canonical:
                     raise BrowserDenied('The browser meeting scope changed')
+                visual = command.action in VISUAL_ACTIONS
+                display = (self.presentations.channel(canonical) if self.presentations is not None
+                           and (visual or command.action == 'read') else None)
+                if display is not None and visual:
+                    display.begin()
                 try:
                     async with asyncio.timeout(48), database_request():
-                        return {'status': 'ok', **await self.action(canonical, project_id, demo, command)}
+                        result = await self.action(canonical, project_id, demo, command)
+                        if display is not None and visual:
+                            await self.capture(canonical, display, result)
                 except (asyncio.CancelledError, TimeoutError):
                     # An aborted MCP call may have changed Chromium before losing its completion.
                     await self.sessions.close_meeting(canonical)
+                    if display is not None:
+                        display.clear('closed')
                     raise
+                finally:
+                    if display is not None and visual and display.changing:
+                        try:
+                            version = self.sessions.current(canonical).version
+                        except BrowserDenied:
+                            version = None
+                        if version == display.latest.version:
+                            display.unchanged()
+                        else:
+                            display.clear('unavailable')
+            # Rendering waits release the browser lock. Other audio and browser operations remain available.
+            if display is not None:
+                if result.get('closed') or result.get('tabs') == []:
+                    result['presentation'] = {'status': 'closed'}
+                else:
+                    version = result.get('version') or result.get('page', {}).get('version')
+                    ack = await display.wait_rendered(version)
+                    result['presentation'] = ack
+                    if ack['status'] not in {'rendered', 'no_viewer'}:
+                        result.pop('page', None)
+                        result['instruction'] = 'The viewer did not confirm this revision. Do not describe it as visible.'
+            return {'status': 'ok', **result}
         except BrowserDenied as exc:
             return {'status': 'denied', 'error': str(exc)}
         except BrowserError as exc:
@@ -144,6 +178,21 @@ class BrowserVoiceController:
         except Exception as exc:
             log.warning('browser_voice_failed', extra={'error_type': type(exc).__name__})
             return {'status': 'unavailable', 'error': 'The browser or project catalog is temporarily unavailable'}
+
+    async def capture(self, canonical, display, result):
+        if result.get('closed') or result.get('tabs') == []:
+            display.clear('closed')
+            return
+        started = time.perf_counter()
+        try:
+            browser = self.sessions.current(canonical)
+            async with asyncio.timeout(8):
+                frame = await browser.capture()
+            if frame.revision != browser.revision:
+                raise BrowserError('Viewport revision changed during capture')
+            display.publish(browser.version, frame, (time.perf_counter() - started) * 1000)
+        except (BrowserError, TimeoutError):
+            display.clear('unavailable')
 
     async def action(self, canonical, project_id, demo, command):
         action = command.action

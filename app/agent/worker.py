@@ -314,7 +314,8 @@ class MeetingAgent(Agent):
                     self.telemetry.emit('response_gate_decided', authorized=allowed,
                                         reason=reason, epoch=epoch, gate_wait_ms=0)
                     if not allowed:
-                        self._cancel_generation(reason)
+                        if reason != 'presentation_pending':
+                            self._cancel_generation(reason)
                         return
                     if turns:
                         serial = turns.tool_serial
@@ -322,6 +323,8 @@ class MeetingAgent(Agent):
                 if epoch != gate.epoch or not gate.tools_allowed():
                     # Explicit stop or a newer turn revokes the rest of this stream.
                     continue
+                if gate.reply_held:
+                    return
                 self.published_audio = True
                 self.speaking_persona = getattr(self, 'persona', PERSONAS['khaled']).name
                 published = True

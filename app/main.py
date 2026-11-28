@@ -166,6 +166,7 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             app.state.archive_repository = None
             app.state.browser_sessions = None
             app.state.browser_voice = None
+            app.state.presentations = None
             if s.browser_mcp_enabled:
                 from app.browser.service import BrowserSessions
 
@@ -181,8 +182,12 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             if s.browser_voice_available:
                 from app.browser.voice_api import BrowserVoiceController
 
+                if s.browser_presentation_available:
+                    from app.browser.presentation import Presentations
+
+                    app.state.presentations = Presentations()
                 app.state.browser_voice = BrowserVoiceController(app.state.browser_sessions, app.state.store,
-                                                                app.state.archive_repository)
+                                                                app.state.archive_repository, app.state.presentations)
             monitor = asyncio.create_task(supervise(app, s), name='meeting-supervisor')
             app.state.monitor = monitor
             monitor.add_done_callback(lambda task: _restart_supervisor(app, s, task))
@@ -199,6 +204,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 await app.state.speech_archive.close()
                 if app.state.browser_voice is not None:
                     await app.state.browser_voice.close()
+                if app.state.presentations is not None:
+                    app.state.presentations.close()
                 if app.state.browser_sessions is not None:
                     await app.state.browser_sessions.close()
                 if archive_sync:
@@ -679,6 +686,10 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         from app.browser.voice_api import register_browser_voice_routes
 
         register_browser_voice_routes(app, authorized)
+        if s.browser_presentation_available:
+            from app.browser.presentation_api import register_presentation
+
+            register_presentation(app, s, authorized, local_dashboard, require_loopback, active_dashboard_sessions)
         if s.browser_voice_local_demo:
             from app.browser.sandbox import BrowserDenied
             from app.browser.service import resolve_project_github
@@ -705,6 +716,10 @@ async def end_meeting(app: FastAPI, meeting: dict) -> None:
     if meeting['bot_id'] and meeting['status'] not in {'left', 'done'}:
         await app.state.recall.leave(meeting['bot_id'])
     await app.state.store.update(sid, 'left')
+    if app.state.presentations is not None:
+        app.state.presentations.disconnect_session(UUID(sid))
+        await app.state.presentations.reap(app.state.store, app.state.browser_sessions,
+                                          app.state.settings.supabase_owner_id)
     if app.state.browser_voice is not None:
         await app.state.browser_voice.end_session(UUID(sid))
     app.state.vision.cancel_session(sid)
@@ -817,4 +832,7 @@ async def supervise_once(app: FastAPI, s: Settings) -> None:
     await store.purge(s.retention_days)
     browsers = getattr(app.state, 'browser_sessions', None)
     if browsers is not None and s.supabase_owner_id is not None:
+        presentations = getattr(app.state, 'presentations', None)
+        if presentations is not None:
+            await presentations.reap(store, browsers, s.supabase_owner_id)
         await browsers.reap(store, s.supabase_owner_id)

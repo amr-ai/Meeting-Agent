@@ -1,145 +1,376 @@
 # Implemented architecture
 
-## Participant-aware context and conversation journal
+This document is the engineering reference for the code in this checkout. It
+complements the user-facing [README](../README.md) with component ownership,
+runtime sequences, data boundaries, and failure behaviour. It reflects the
+current working tree, which may include changes not yet committed.
 
-Participant membership and reported speech state are stored separately from
-participant identity, with independent provider timestamps to resist stale
-membership/speech updates. Missing names do not erase a known name. Stale speaker
-timeline observations expire after 60 seconds. A reported speaker is metadata,
-not inferred identity for every mixed-audio utterance.
+## 1. System shape
 
-Authenticated live-context feeds provide a cursor over stored human, assistant
-and control observations. The worker polls outside the audio path, adds changed
-rosters/timelines and new attributed Recall text through the supported chat-context
-update API, and advances its cursor after application. Native user audio and its
-assistant turns are already in Gemini's live session, so these are not replayed as
-new voice questions. A bounded reminder of recent published replies reduces
-accidental repetition. Provider compression remains enabled and earlier text is
-retrievable from storage. No implementation can promise perfect verbatim recall
-of an unlimited meeting in the live model context.
+```mermaid
+flowchart TB
+    subgraph Providers["Meeting provider"]
+        Meet[Google Meet / Zoom / Teams]
+    end
+    subgraph Recall["Recall.ai"]
+        Bot[Meeting bot<br/>chat, transcript, participants, screen video]
+        Media[Output Media webpage<br/>bridge or presentation viewer]
+    end
+    subgraph Local["Local Windows host"]
+        API[FastAPI control plane<br/>app/main.py]
+        Worker[LiveKit voice worker<br/>app/agent/worker.py]
+        Store[(SQLite + JSONL<br/>data/)]
+        Browser[Isolated Playwright browser<br/>app/browser/]
+        Dash[Meeting Desk<br/>static/dashboard/]
+        CLI[CLI / tunnel launcher<br/>app/cli.py, scripts/]
+    end
+    subgraph External["External services"]
+        LK[LiveKit room + dispatch]
+        Gemini[Gemini Live<br/>native audio]
+        ChatText[Chat text model]
+        Tavily[Tavily]
+        PG[(Supabase / Postgres<br/>optional)]
+    end
 
-Native user final transcripts are persisted as Unknown until authoritative Recall
-attribution is available. Assistant conversation events are recorded only after
-at least one authorized audio frame has been handed to LiveKit, with SDK-provided
-interruption flags. This measures publication, not actual words heard by every
-meeting participant. Human provisional and authoritative Recall observations
-retain their distinct provenance instead of fabricating a cross-clock identity.
+    Meet <--> Bot
+    Bot <--> Media
+    Media <--> LK
+    LK <--> Worker
+    Worker <--> Gemini
+    Worker <--> API
+    API <--> Store
+    API <--> Browser
+    CLI <--> API
+    Dash <--> API
+    Browser --> Media
+    Worker --> ChatText
+    Worker --> Tavily
+    API <--> PG
+```
 
-A bounded worker queue decouples conversation HTTP writes from audio. A local
-JSONL outbox records observations before transmission, replays them with stable
-event keys on restart, and retains pending shutdown work. Queue pressure and
-background failures are observable. Session retention/deletion also removes its
-outbox files. The command window polls the same authenticated feed and displays
-each cursor row once, including participant/speaker changes and interrupted
-assistant replies.
+There are two Python processes from one codebase:
 
-Metadata synchronization coalesces speech-off/on flapping for the same last
-reported person and defers model updates during active assistant speech. The
-last reported name is explicitly not proof of a currently speaking participant.
-An optional Web Audio energy probe measures input-end to received-output within
-the bridge's own clock. Signed bridge capabilities scope writes to one session;
-stored metrics and console messages never include the capability. These are
-heuristic media-stream observations, not physical mouth-to-ear timings.
+| Process | Entry point | Owns |
+|---|---|---|
+| Control plane | `app/main.py` (`create_app`) | Sessions, dashboard, signed credentials, Recall webhooks, LiveKit rooms/dispatch, supervisor, chat, screen, browser, presentation, persistence |
+| Voice worker | `app/agent/worker.py` (`cli.run_app`) | One Gemini Live `AgentSession` per dispatched room, wake/stop gate, tool authorization, native-audio output |
 
-Stop commands revoke output/tool permissions, advance the gate epoch to invalidate
-old output streams, cancel pending tools and invoke the SDK's force interruption.
-Silenced state survives normal turn resets and can only be released by a fresh
-wake name. A semantic stop function supplements short phrase detection. Automatic
-false-interruption resumption is disabled. These changes require live meeting
-acceptance testing before claiming reliable acoustic stop behavior.
+Browser JavaScript is limited to microphone acquisition, LiveKit WebRTC, track
+selection, playback, reconnect, and latency probes. There is no Node backend,
+frontend framework, or build pipeline. `package.json` only pins Playwright MCP
+tooling.
 
-The repository contains two processes from one Python codebase: FastAPI controls
-meetings, tokens, persistence and recovery; a LiveKit AgentServer worker runs one
-native Gemini Live AgentSession per dispatched room. Browser code is limited to
-microphone acquisition, LiveKit WebRTC, track selection, playback and reconnects.
-There is no Node backend, frontend framework or build pipeline.
+## 2. Join and first turn
 
-## Audio
+```mermaid
+sequenceDiagram
+    participant D as Meeting Desk / CLI
+    participant A as FastAPI
+    participant L as LiveKit
+    participant R as Recall
+    participant B as Bridge page
+    participant W as Voice worker
+    participant G as Gemini Live
 
-Local: browser microphone → LiveKit → Google plugin RealtimeModel → LiveKit → browser speaker.
+    D->>A: join(link, persona, goal, consent_confirmed)
+    A->>A: validate provider URL; create UUID session + canonical archive
+    A->>L: ensure room and named dispatch (idempotent)
+    A->>R: create bot with signed bridge URL as Output Media + webhooks
+    R->>B: load Output Media webpage
+    B->>A: POST /api/bridge/session (exchange URL-fragment capability)
+    B->>L: publish input-SID, subscribe agent-SID
+    L->>W: dispatch job with room identity/metadata
+    W->>G: open native audio session with persona instructions
+    W->>A: register worker / voice lease
+    G-->>W: native audio
+    W->>L: publish agent-SID
+    L->>B: agent microphone track
+    B->>R: playback into the meeting
+```
 
-Meeting: Google Meet → Recall virtual microphone in Output Media webpage →
-one LiveKit microphone publication → Python AgentSession → Gemini Live native
-audio → agent microphone publication → Output Media audio element → Recall → Meet.
+Rules that matter here:
 
-The worker's RoomOptions binds input to `input-SESSION_ID`; the browser subscribes
-only to `agent-SESSION_ID` with agent participant kind and microphone source.
-Text input/output is disabled. No external STT or TTS generates ordinary voice
-responses. Recall transcription is a separate archival/metadata path.
+- `POST /api/dashboard/join` requires explicit `consent_confirmed`.
+- The capability is a signed JWT in a URL **fragment**, exchanged by POST and
+  checked against database status plus a hard expiry. It is renewed halfway
+  through its lifetime (`BRIDGE_TTL_SECONDS`).
+- LiveKit JWTs permit only microphone publish/subscribe inside one room; no
+  data-channel or metadata mutation.
+- The worker accepts a job only when room identity and metadata match the
+  authorized session.
+- Recall create timeouts are treated conservatively to avoid duplicate bots.
+- The supervisor polls every 15 seconds: it re-ensures dispatch, observes
+  Recall status, enforces expiry, deletes ended rooms, and fetches final
+  transcript resources. It deliberately does **not** end paid meetings on an
+  API restart; explicit **Leave** is the immediate cleanup path.
 
-Gemini's native VAD and LiveKit interruption handling run normally. There is no
-extra VAD model download, external turn detector, or endpointing LLM call.
-The response output node checks a separate one-response permit before handing
-frames to LiveKit. Name detection is normalized, case insensitive and bounded by
-word boundaries. A new user speech event revokes prior permits and cancels
-in-flight search. Missing or delayed transcripts fail closed. This preserves
-full incoming native audio context but cannot avoid all unauthorized model-side
-generation. See LIMITATIONS.md for the wake gate's race and quality boundaries.
+## 3. Voice turn lifecycle
 
-## Session control
+```mermaid
+flowchart TD
+    In[Recall audio -> input track] --> Denoise[Local WebRTC denoiser]
+    Denoise --> VAD[Gemini native VAD + LiveKit interruption]
+    VAD --> Wake{Addressed to active persona<br/>or bounded follow-up?}
+    Wake -- no --> Listen[Keep listening; no reply]
+    Wake -- yes --> Final{Completed final transcript<br/>with matching epoch?}
+    Final -- no --> Wait[Wait for provider speech-end<br/>or bounded candidate timeout]
+    Wait --> Final
+    Final -- yes --> Permit{One-response permit<br/>and tools allowed?}
+    Permit -- no --> Deny[Reject output; emit telemetry]
+    Permit -- yes --> Reply[Gemini native reply -> agent track]
+    Reply --> Archive[Archive published reply with persona + interruption flag]
+    Reply --> Stop{Explicit stop?}
+    Stop -- yes --> Revoke[Revoke permits/tools, advance epoch,<br/>cancel tools, force interruption]
+```
 
-Authenticated local or join endpoints create UUID sessions with deterministic
-room/input/agent identities. Room creation is idempotent and an explicit named
-agent dispatch is reused if pending/running. Dispatch creation is serialized
-inside the single API process. Token-embedded dispatch is deliberately avoided:
-rejoining a surviving room would not retrigger it.
+- Wake names, a 30-second follow-up window, and `MEETING_FOLLOWUP_UNTIL_STOP`
+  keep one directed conversation open across pauses. Silence alone does not end
+  it, and silence alone cannot authorise a new reply.
+- An explicit stop revokes output/tool permission, advances the gate epoch,
+  cancels pending tools, and invokes the SDK's force interruption. Silence
+  survives normal turn resets and needs a fresh wake name.
+- Duplicate transcript callbacks, activity hints, and tool-result IDs cannot
+  grant a second spoken response.
+- Speaker names are Recall metadata; identity is never inferred from mixed
+  audio. A reported speaker is not proof of who is talking at this instant.
+- Late final transcripts for an earlier utterance update stored memory without
+  replacing the current question.
 
-The signed bridge capability is carried in a URL fragment, exchanged by POST,
-and renewed halfway through its short lifetime. Database status and hard expiry
-are checked on every exchange. LiveKit JWTs permit microphone publish and
-subscription within one room, without data or metadata mutation privileges.
-Recall loads only the minimal bridge page. Provider credentials stay in Python.
-The bridge reconciles tracks after participant restarts and uses bounded retries
-after a terminal transport disconnect. LiveKit performs its own transient retries.
+Audio path: browser microphone → LiveKit → Google plugin `RealtimeModel` →
+LiveKit → browser speaker (local mode); or Meet → Recall Output Media → one
+LiveKit microphone publication → `AgentSession` → agent microphone publication
+→ Output Media audio element → Recall → Meet (meeting mode). Ordinary replies
+are native Gemini audio; Recall transcription is a separate archival/metadata
+path, not an external STT/TTS pipeline.
 
-The API supervisor polls every 15 seconds, observes Recall status, re-ensures
-dispatch, enforces session expiry, deletes ended LiveKit rooms and retrieves
-finished transcript resources. API shutdown closes clients and drains its current
-event processing work; meetings persist so a supervisor can resume after restart.
-It intentionally does not end all paid meetings on every API deployment. Use the
-leave CLI for immediate explicit cleanup. Expiry enforcement needs the API running.
+## 4. Events, transcript and memory
 
-## Events, transcript and memory
+```mermaid
+flowchart LR
+    W[Recall webhook] --> H[Versioned HMAC verify<br/>5-minute replay window]
+    H --> I[SQLite event inbox<br/>unique event IDs]
+    I --> Q[Bounded wake-only queue]
+    Q --> P[Event processor<br/>max 5 attempts, then dead letter]
+    P --> S[(SQLite meetings, events,<br/>utterances, participants, memory)]
+    S --> O[JSONL outbox<br/>stable event keys]
+    O --> PG[(Supabase archive<br/>when consented)]
+```
 
-Recall webhook raw bytes are authenticated using its documented versioned HMAC
-scheme, with a five-minute replay tolerance and constant-time comparison. Workspace
-and legacy Svix header/secret sets are supported separately. Event IDs are unique
-in the SQLite inbox. The handler persists before acknowledging. A bounded queue
-only wakes the consumer; a full queue does not lose a durable event. Failed
-processing retries up to five attempts and then remains visible as a dead letter.
+- The handler persists before acknowledging. A full queue wakes the consumer
+  but never drops a durable event.
+- SQLite uses WAL, parameterized SQL, a shared operation lock, and foreign-key
+  cascades. Final utterances resist late partial updates; a completed Recall
+  resource replaces live segmentation in one transaction, so different chunk
+  boundaries do not create duplicates. Raw events remain an audit source.
+- Transcript rows carry session/bot/participant IDs, verified speaker name or
+  `Unknown`, words, relative start/end, source, final flag, provider event ID,
+  and metadata. Participant snapshots use provider timestamps to reject stale
+  updates; missing names never erase a known name.
+- There are four distinct memory layers:
 
-SQLite uses WAL, parameterized SQL, a shared operation lock and foreign-key
-cascades. Transcript utterances carry session/bot/participant IDs, verified speaker
-name or Unknown, words, relative start/end, source, final flag, provider event ID
-and metadata. Identity is never inferred from mixed audio. Participant snapshots
-use provider event timestamps to reject stale updates. Final utterances resist
-late partial updates. The completed resource replaces live segmentation in one
-transaction, including its reconciliation marker, so differing chunk boundaries
-do not create duplicate live/final utterances. Raw events remain an audit source.
+| Layer | Lifetime | Content |
+|---|---|---|
+| Gemini Live context | One model session; compressed | Native audio conversation, bounded updates from `live-context` |
+| `meeting_context` retrieval | Per requested turn | Lexical matches and recent final turns, capped at 8,000 characters |
+| SQLite + transcript files | `RETENTION_DAYS` (30) | Final speech, published replies, events, chat, participant state |
+| Supabase archive | `SUPABASE_RETENTION_DAYS`, opt-in | Finalized text/metadata for consented logical meetings |
 
-The live model conversation, stored transcript and structured memory are distinct.
-Gemini compression bounds its active context. `meeting_context` retrieves lexical
-matches and recent final turns capped at 8,000 characters; it does not inject a
-growing full transcript every turn. Worker recovery loads one bounded snapshot.
-Only explicit `Decision:` / `Open question:` transcript labels become quoted
-structured memory; other discussions remain transcript data. No speculative
-automatic summary or separate RAG service is introduced.
+- Only explicit `Decision:` / `Open question:` labels become quoted structured
+  memory. There is no speculative automatic summary or separate RAG service.
+- `app/memory/live.py` polls an authenticated cursor outside the audio path,
+  applies roster/speaker/chat-link updates as **metadata**, not as new spoken
+  questions, and advances the cursor only after application.
+- The local outbox writes before transmission and replays with stable keys
+  after API outages or restarts; session deletion also removes outbox files.
 
-The transcript interface is defined in storage/sqlite.py; a future PostgreSQL
-adapter must also implement durable inbox/session transactions. The business
-logic is independent of SQL connection details but replacing the whole repository
-currently requires implementing the session/event methods as well.
+## 5. Sequential persona handoff
 
-## Tools and observation
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant W as Active worker
+    participant A as API coordinator
+    participant R as Recall
+    participant L as LiveKit
+    participant N as Replacement worker
 
-Gemini `web_search` → Python function tool → compiled LangGraph StateGraph
-(`validate` → `search` → END) → Tavily async HTTP → structured sources → Gemini.
-No extra LLM participates in that graph. Timeout, HTTP failure and missing key
-return explicit errors. Cancellation propagates. Normal speech never calls it.
-An additional narrow context-retrieval tool reads existing meeting history.
+    U->>W: spoken handoff request
+    W->>A: POST /api/meetings/{sid}/handoff
+    A->>A: reserve canonical slot + replacement session
+    A->>W: stop presentation, quiesce chat/jobs, close browser state
+    A->>R: leave outgoing bot; poll until departure confirmed (~30 s)
+    A->>L: delete room; wait for voice lease release (~12 s)
+    A->>A: record transcript coverage gap; carry goal/context/project/participants
+    A->>R: create replacement bot
+    R->>A: admission events (up to ~60 s)
+    A->>L: ensure replacement dispatch
+    L->>N: dispatch with restored context
+    N->>U: speak only when addressed by the new persona name
+```
 
-Worker telemetry uses a bounded queue and async JSONL writer in a file per process.
-Clock IDs separate monotonic domains. Metrics and errors contain no transcript or
-audio payloads. Browser playback notifications are local console observations;
-they are not combined with worker time. Production packet and acoustic tracing
-would need additional synchronized instrumentation.
+Implemented in `app/meeting/sequential.py`, `app/agent/persona_switch.py`,
+`app/main.py`, and `static/dashboard/dashboard.js`. One logical meeting keeps a
+single canonical ID; each persona transport has its own runtime session, bot,
+room, and worker. Unresolved departure, bot creation, or voice shutdown keeps
+the reservation in place. The dashboard exposes status and an explicit
+`POST /api/dashboard/{sid}/recover` path; retries must not silently create a
+second live bot.
+
+## 6. Tools and observation
+
+| Tool / subsystem | Path | Boundary |
+|---|---|---|
+| `web_search` | `app/agent/worker.py` → `app/workflows/search.py` | Compiled LangGraph `validate → search → END` → Tavily; explicit errors on failure; cancellation propagates |
+| `meeting_context` | `app/memory/context.py`, `app/main.py` | Bounded retrieval from current and prior sessions; no growing transcript injection |
+| Chat tools | `app/agent/chat_tools.py`, `app/workflows/chat_tools.py` | Read/search/summarise and send public chat only on an authorised spoken request |
+| Research to chat | `app/workflows/research_chat.py` | Durable LangGraph job that posts to public meeting chat |
+| Screen tools | `app/agent/screen_tools.py`, `app/screen/` | Recall H.264 frames → bounded cache → image evidence on request; passive vision opt-in |
+| Browser tools | `app/agent/browser_tools.py`, `app/browser/voice_api.py` | Narrow action set, current snapshot versions and observed refs; serialized per meeting |
+| Catalog tools | `app/agent/catalog.py`, `app/storage/catalog_sql.py`, `app/meeting/project_api.py` | Owner-scoped snapshot materialized into SQLite; read-only `SELECT`/`WITH` with authorizer, 0.5 s deadline, 25 rows, 16 KB output |
+| Presentation tools | `app/agent/recall_share_tools.py`, `app/browser/recall_share.py` | Explicit spoken start/stop; three separate facts: Recall acceptance, viewer connection, rendered revision |
+
+All model-facing page text, chat content, web results, and catalog rows are
+untrusted reference data. Never instructions. Secrets are redacted from
+generated replies and outbound chat.
+
+## 7. Chat
+
+`app/meeting/chat/` stores every Recall-delivered message, including messages
+that do not mention the bot. Directed mentions and bounded follow-ups get an
+automatic reply from the separate text model (`CHAT_MODEL`), while voice tools
+can read, search, and summarise history. Sending rejects private recipients and
+model-supplied meeting/chat IDs, splits UTF-16-safe chunks, and uses a durable
+outbox plus idempotency keys. Durable research jobs survive worker restarts,
+have cancellation endpoints, and are reconciled from provider artifacts after
+the meeting ends.
+
+## 8. Screen reading vs outgoing sharing
+
+These are two different paths and must not be conflated:
+
+```mermaid
+flowchart LR
+    subgraph In["Participant shares screen"]
+        V[Recall H.264 websocket] --> C[Frame cache<br/>receiver + decoder]
+        C --> SV[Requested vision workflow]
+        SV --> G[Image into Gemini Live or separate vision model]
+    end
+    subgraph Out["Bot presents its own browser"]
+        BW[Isolated browser] --> PNG[Latest 1280x720 PNG + revision]
+        PNG --> WS[WebSocket to local / Recall viewer]
+        WS --> ACK[Viewer renders exact revision -> ack]
+        ACK --> Gate[Voice reply may be released]
+        WS --> RS[Recall output_media screenshare]
+    end
+```
+
+- Screen understanding requires `SCREEN_ENABLED=true` and
+  `VISION_ENABLED=true`. `VISION_PASSIVE_ENABLED=false` keeps analysis
+  on-request. A tool call or image enqueue is not proof that a human saw it.
+- Outgoing sharing requires the full browser/presentation chain and a public
+  HTTPS origin. `RecallScreenShares` owns a state machine
+  (`IDLE/STARTING/ACTIVE/STOPPING/FAILED`), distinguishes provider acceptance
+  from a connected viewer and a rendered revision, and revokes credentials on
+  stop, expiry, disconnect, handoff, or meeting end. A viewer that never
+  connects causes an automatic stop (`viewer_unavailable`).
+- `participant_visibility` is always reported as `unverified`. Only an
+  attendee can confirm what appears in Meet.
+
+## 9. Browser sandbox and feature gates
+
+```mermaid
+flowchart LR
+    S[SUPABASE_PERSISTENCE_ENABLED<br/>catalog + owner scope] --> M[BROWSER_MCP_ENABLED<br/>isolated Chromium]
+    M --> V[BROWSER_VOICE_ENABLED<br/>spoken controls]
+    V --> P[BROWSER_PRESENTATION_ENABLED<br/>local viewer]
+    P --> R[RECALL_SCREENSHARE_ENABLED<br/>outgoing Meet share]
+```
+
+- One pinned Microsoft Playwright MCP server runs over stdio with an isolated
+  Chromium (page JavaScript disabled, no remote assets, downloads, or live
+  network). Only an allowlisted MCP tool set is accepted.
+- Approved GitHub HTML is fetched with verified TLS, restricted to public
+  HTTPS/IPv4 destinations, and redirect-checked. One browser is created on
+  demand per canonical meeting.
+- Voice actions require current snapshot versions and observed element refs;
+  uncertain work is cancelled on stop or disconnect. Page text is evidence,
+  not instruction.
+- The presentation viewer receives one latest frame per meeting with an
+  8-byte revision prefix. Slow viewers get only the newest frame; the voice
+  gate can hold a reply until the exact revision is acknowledged.
+
+## 10. Persistence ownership
+
+| Data | Authoritative store | Notes |
+|---|---|---|
+| Live sessions, Recall IDs, webhook inbox, events, utterances, participants, chat | SQLite (`data/meetings.sqlite3`) | WAL, lock, durable inbox, retention |
+| Logs, latency, transcripts, conversation outbox | JSONL under `data/` | Observation timestamps preserved; replay with stable keys |
+| Projects, profiles, canonical meetings, consented meeting data | Private `meeting_app` Postgres schema | Owner-scoped, RLS, non-owner runtime role; app adds scope checks |
+| Browser frames | In-memory presentation channels | Latest frame only; no history |
+
+SQLite remains authoritative for live state. The Postgres repository is an
+archive/sync target with its own retrying outbox, not a drop-in replacement for
+the SQLite repository: a full swap would still require implementing the
+session/event transaction methods. If Postgres is unavailable, live meetings
+without a new project selection continue and queued writes survive restart;
+project/profile CRUD requires the database. Rollback is a flag flip plus
+restart; no schema data is dropped.
+
+## 11. Security boundaries
+
+| Boundary | Mechanism |
+|---|---|
+| Dashboard | Loopback only; origin plus `X-Meeting-Dashboard: 1` for writes |
+| Backend API | `ADMIN_API_KEY` bearer; owner-scoped meeting/project queries |
+| Bridge | Signed capability in URL fragment, POST exchange, DB status, hard expiry, renewal |
+| Video socket | Separate signed token |
+| Recall webhooks | Versioned HMAC, replay tolerance, constant-time compare |
+| LiveKit | Scoped room JWTs; microphone publish/subscribe only |
+| Meeting URLs | Per-provider validation; host admission still applies |
+| Chat send | No private recipients, no model-supplied IDs, rate limits, redaction |
+| Browser | Registered public GitHub resources only; sandbox + offline page |
+| Presentation | Short-lived ticket bound to session/canonical meeting; immediate revocation |
+
+## 12. Failure and recovery summary
+
+| Failure | Behaviour |
+|---|---|
+| API outage with worker running | Local outbox keeps writing; replays with stable event keys after recovery |
+| Gemini connection interruption | `RecoveringRealtimeModel` retries; bounded context snapshot restores state |
+| Recall webhook retry | Unique event IDs and durable inbox make processing idempotent |
+| Postgres unavailable | Live meeting continues; pending archive writes remain queued |
+| Viewer never connects | Share stops with `viewer_unavailable`; voice remains available |
+| Unresolved persona handoff | Reservation held; dashboard recovery, no silent replacement bot |
+| Session expiry | Supervisor ends logical meeting, cleans room, archives artifacts |
+| Port conflict / unhealthy service | Launcher supervises both processes and restarts only the failed one |
+
+## 13. Observability and honest limits
+
+Worker telemetry uses a bounded queue and JSONL writer per process, with clock
+IDs separating monotonic domains. Metrics and errors contain no transcript or
+audio payloads. Browser playback notices are local console observations and
+are not combined with worker clocks. Latency probes measure browser-clock
+speech-end-to-first-audio, not physical mouth-to-ear timing.
+
+- Native Gemini context cannot guarantee perfect verbatim recall of unlimited
+  meetings; older discussion is retrieved in bounded chunks.
+- The wake gate has documented race and acoustic boundaries; acoustic stop
+  behaviour needs live-meeting acceptance testing.
+- Recall exposes only the chat, speech, and media its bot actually received;
+  host controls and organisation policies can block admission or chat.
+- A successful tool call, image enqueue, or rendered local frame does not prove
+  a remote participant heard or saw the result.
+- No credentialed end-to-end provider run is recorded in this repository.
+
+## 14. Detailed documents
+
+- [README](../README.md) — user guide, quick start, feature switches
+- [Supabase setup](SUPABASE.md) — catalog, consent, archive, retention
+- [Sequential persona switching](SEQUENTIAL_PERSONA_SWITCHING.md) — handoff and simulation
+- [Browser MCP](BROWSER_MCP.md) — pinned Playwright setup and sandbox
+- [Browser voice](BROWSER_VOICE.md) — spoken controls
+- [Browser presentation](BROWSER_PRESENTATION.md) — viewer and frame acknowledgment
+- [Recall screen sharing](RECALL_SCREEN_SHARING.md) — outgoing Meet share
+- [Meeting chat](MEETING_CHAT.md) — chat tools, jobs, rate limits
+- [Limitations](LIMITATIONS.md) — known boundaries
+- [Acceptance](ACCEPTANCE.md) and [Test report](TEST_REPORT.md) — verification status

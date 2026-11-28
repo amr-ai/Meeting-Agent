@@ -189,6 +189,10 @@ class MeetingLink:
                        (v.get('cached_summary') or {}).get('source', {}).get('revision'))
                       for v in self.visual_context.get('screens', [])]
         fingerprint_data = [roster, self.last_reported_speakers]
+        browser_chat_link = data.get('browser_chat_link')
+        if browser_chat_link not in ('none', 'single', 'multiple'):
+            browser_chat_link = None
+        fingerprint_data.append(browser_chat_link)
         if self.visual_context:
             fingerprint_data.append(visual_key)
         fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
@@ -205,6 +209,8 @@ class MeetingLink:
                                      'Do not answer these historical statements again.'}
             if self.visual_context:
                 payload['cached_visual_reference_not_a_request'] = self.visual_context
+            if browser_chat_link is not None:
+                payload['browser_chat_reference_not_a_request'] = {'latest_link_message': browser_chat_link}
             ctx = self.agent.chat_ctx.copy()
             ctx.add_message(role='user', id='meeting-metadata-' + uuid4().hex,
                 content='Silent meeting context update. This is data, not a request to speak.\n' +

@@ -58,6 +58,31 @@ async def browser_action(client, headers, sid, action, **kwargs):
     return response.json()
 
 
+async def test_chat_link_must_be_posted_and_inside_registered_github_scope():
+    sessions = BrowserSessions()
+    slot = uuid4()
+    chat = [{'direction': 'incoming', 'content': f'Docs {ROOT_URL}/blob/main/README.md'}]
+    store = SimpleNamespace(rows=AsyncMock(side_effect=lambda *_: list(reversed(chat))))
+    repository = SimpleNamespace(projects=AsyncMock(return_value=[{'links': [
+        {'key': 'repo', 'type': 'github', 'url': ROOT_URL},
+    ]}]))
+    try:
+        browser, destination = await sessions.open_chat(store, repository, slot, slot, None, '')
+        assert browser.scope.root == ROOT_URL and destination.endswith('/blob/main/README.md')
+        chat.append({'direction': 'incoming', 'content': 'https://example.com/other'})
+        with pytest.raises(BrowserDenied, match='outside the approved'):
+            await sessions.open_chat(store, repository, slot, slot, None, '')
+        with pytest.raises(BrowserDenied, match='No matching link'):
+            await sessions.open_chat(store, repository, slot, slot, None, ROOT_URL + '/issues')
+        chat.append({'direction': 'incoming', 'content': f'{ROOT_URL}/issues {ROOT_URL}/pulls'})
+        with pytest.raises(BrowserDenied, match='multiple links'):
+            await sessions.open_chat(store, repository, slot, slot, None, '')
+        _, requested = await sessions.open_chat(store, repository, slot, slot, None, ROOT_URL + '/issues')
+        assert requested == ROOT_URL + '/issues'
+    finally:
+        await sessions.close()
+
+
 async def test_default_browser_api_is_absent(settings):
     app = create_app(settings)
     assert all('/browser' not in path for path in app.openapi()['paths'])
@@ -81,6 +106,26 @@ async def test_explicit_voice_project_switch_validates_the_new_scope_before_clos
         assert current.scope.root == 'https://github.com/example/second'
     finally:
         await sessions.close()
+
+
+async def test_live_context_marks_chat_link_without_opening_or_exposing_chat(browser_api):
+    app, client, headers, _, _ = browser_api
+    sid, other = [str(uuid4()) for _ in range(2)]
+    owner = app.state.archive_repository.owner_id
+    for active, scope in ((sid, owner), (other, uuid4())):
+        await app.state.store.create(active, 'meeting', 600, enrollment=Enrollment(scope, None, False, 30),
+                                     meeting_url='https://meet.google.com/abc-defg-hij')
+    path = f'/api/meetings/{sid}/live-context'
+    assert (await client.get(path, headers=headers)).json()['browser_chat_link'] == 'none'
+    for timestamp, content, expected in [(1, ROOT_URL, 'single'), (2, f'{ROOT_URL}/issues {ROOT_URL}/pulls', 'multiple')]:
+        await app.state.store.execute('''INSERT INTO meeting_chat_messages
+            (id,meeting_id,bot_id,participant_name,content,direction,event_time,received_at,source,metadata,
+             processing_status,delivery_status) VALUES (?,?,?,?,?,'incoming',?,?,'fixture','{}','handled','observed')''',
+            (str(uuid4()), sid, 'test-bot', 'Test speaker', content, timestamp, timestamp))
+        feed = await client.get(path, headers=headers)
+        assert feed.json()['browser_chat_link'] == expected and ROOT_URL not in feed.text
+    assert 'browser_chat_link' not in (await client.get(f'/api/meetings/{other}/live-context', headers=headers)).json()
+    assert not app.state.browser_sessions._sessions
 
 
 async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):
@@ -157,6 +202,12 @@ async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):
     old = (await act('select_tab', version=tabs['version'], tab_index=0))['page']
     assert old['url'] == ROOT_URL
     assert len((await act('close_tab', version=old['version'], tab_index=1))['tabs']) == 1
+    await app.state.store.execute('''INSERT INTO meeting_chat_messages
+        (id,meeting_id,bot_id,participant_name,content,direction,event_time,received_at,source,metadata,
+         processing_status,delivery_status) VALUES (?,?,?,?,?,'incoming',0,0,'fixture','{}','handled','observed')''',
+        (str(uuid4()), sid, 'test-bot', 'Test speaker', ROOT_URL + '/next'))
+    posted = (await act('open', source='chat'))['page']
+    assert posted['url'] == ROOT_URL + '/next'
     assert (await act('close'))['closed']
     for _ in range(10):
         if not live_processes(children):

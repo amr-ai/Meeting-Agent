@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.browser.contracts import BrowserAction
 from app.browser.sandbox import BrowserDenied, BrowserError
+from app.browser.service import chat_link_state
 from app.browser.session import SNAPSHOT_REF
 from app.meeting.project_api import database_request
 
@@ -31,6 +32,7 @@ class BrowserCommand(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     action: BrowserAction
     project_name: str = Field(default='', max_length=160)
+    source: Literal['project', 'chat'] = 'project'
     resource_key: str = Field(default='', max_length=64)
     version: str = Field(default='', pattern=r'^(?:[a-f0-9]{32}:\d+)?$', max_length=48)
     ref: str = Field(default='', pattern=r'^(?:(?:f\d+)*e\d+)?$', max_length=40)
@@ -97,6 +99,13 @@ class BrowserVoiceController:
         self.cancelled = OrderedDict()
         self.closed = False
 
+    async def chat_link_context(self, sid):
+        try:
+            await self.sessions.voice_scope(self.store, self.repository, sid)
+        except BrowserDenied:
+            return None
+        return await chat_link_state(self.store, sid)
+
     async def execute(self, sid, request_id, command):
         key = (sid, request_id)
         if self.closed or self.cancelled.get(key, 0) > time.monotonic():
@@ -143,7 +152,7 @@ class BrowserVoiceController:
                     display.begin()
                 try:
                     async with asyncio.timeout(48), database_request():
-                        result = await self.action(canonical, project_id, demo, command)
+                        result = await self.action(sid, canonical, project_id, demo, command)
                         if result.get('status') == 'denied':
                             return result
                         if visual and not result.get('closed') and result.get('tabs') != []:
@@ -206,12 +215,17 @@ class BrowserVoiceController:
         except (BrowserError, TimeoutError):
             display.clear('unavailable')
 
-    async def action(self, canonical, project_id, demo, command):
+    async def action(self, sid, canonical, project_id, demo, command):
         action = command.action
         if action == 'open':
-            browser = await self.sessions.open_voice(self.repository, canonical, project_id, demo,
-                                                     command.project_name, command.resource_key or None, command.url)
-            return {'page': page_evidence(browser, await browser.navigate(command.url or browser.scope.root))}
+            if command.source == 'chat':
+                browser, url = await self.sessions.open_chat(self.store, self.repository, sid, canonical,
+                                                             project_id, command.url)
+            else:
+                browser = await self.sessions.open_voice(self.repository, canonical, project_id, demo,
+                                                         command.project_name, command.resource_key or None, command.url)
+                url = command.url or browser.scope.root
+            return {'page': page_evidence(browser, await browser.navigate(url))}
         if action == 'close':
             await self.sessions.close_meeting(canonical)
             return {'closed': True}

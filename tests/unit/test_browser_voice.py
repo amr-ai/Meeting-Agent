@@ -13,6 +13,7 @@ from livekit.plugins.google.utils import create_tools_config
 
 from app.agent.gating import ResponseGate
 from app.agent.worker import MeetingAgent, create_model
+from app.memory.live import MeetingLink
 from app.observability.telemetry import Telemetry
 from app.voice.native_tools import NATIVE_TOOL_REPLY
 from tests.unit.test_native_tool_replies import history
@@ -39,6 +40,64 @@ async def test_browser_declaration_is_opt_in_and_has_only_typed_read_only_operat
             'list_tabs', 'open_tab', 'select_tab', 'close_tab', 'close',
         }
         assert 'version' in decl.parameters.properties and 'javascript' not in decl.parameters.properties
+        chat_decl = next(d for t in tools for d in t.function_declarations or () if d.name == 'open_meeting_chat_link')
+        assert set(chat_decl.parameters.properties) == {'posted_url'}
+        assert not chat_decl.parameters.required and 'Call with no arguments' in chat_decl.description
+
+
+async def test_recent_chat_link_reaches_gemini_as_context_without_starting_a_turn(settings, monkeypatch):
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(RealtimeSession, '_main_task', idle)
+    model = create_model(settings)
+    provider = model.session()
+    sent = []
+    monkeypatch.setattr(provider, '_send_client_event', sent.append)
+    agent = SimpleNamespace(chat_ctx=llm.ChatContext())
+
+    async def remember(ctx):
+        agent.chat_ctx = ctx
+        provider._sync_chat_ctx(ctx)
+
+    agent.update_chat_ctx = remember
+    try:
+        async with httpx.AsyncClient() as http:
+            link = MeetingLink(agent, http, settings, 'browser-test', Telemetry('browser-test', settings.latency_path))
+            await link.apply({'active_speakers': [], 'participants': [], 'messages': [], 'cursor': 0,
+                              'browser_chat_link': 'single'})
+        assert len(sent) == 1 and isinstance(sent[0], types.LiveClientContent)
+        assert sent[0].turn_complete is False
+        text = sent[0].turns[0].parts[0].text
+        assert 'not a request to speak' in text and '"latest_link_message": "single"' in text
+    finally:
+        await provider.aclose()
+        await model.aclose()
+
+
+async def test_open_chat_link_uses_native_browser_operation_without_requiring_link_or_project(settings):
+    payloads = []
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={'status': 'ok'})
+
+    async def update(message, *, silent):
+        assert silent
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        agent = make_agent(settings, http)
+        source = SimpleNamespace(call_id='posted-link')
+        context = SimpleNamespace(function_call=source, update=update)
+        tool = agent.browser_tools.open_meeting_chat_link
+        assert 'error' in await tool(context) and not payloads
+        assert agent.gate.transcript('يا آدم افتح اللينك اللي بعته')
+        result = await tool(context)
+        assert result.output == {'status': 'ok'}
+        assert source.extra[NATIVE_TOOL_REPLY]['root'] == 'posted-link'
+        assert payloads == [{'action': 'open', 'source': 'chat', 'url': ''}]
+
+
 async def test_browser_background_work_does_not_claim_a_new_turn_and_stop_cancels_on_server(settings):
     arrived, release = asyncio.Event(), asyncio.Event()
     calls, progress = [], []

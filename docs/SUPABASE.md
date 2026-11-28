@@ -53,6 +53,7 @@ Catalog management is available through the loopback-only endpoints `GET` and `P
 The existing backend bearer credential authorizes requests from the application. The current runtime session supplies the owner and project scope. These endpoints are available for later agent integration. Keep the bearer in the backend.
 
 - `GET /api/meetings/{runtime_session_id}/project` returns the associated project and canonical meeting UUID.
+- `GET /api/meetings/{runtime_session_id}/project/lookup?name=Meeting%20Agent` looks up a saved project and its links in the session owner's catalog, even when the meeting has no assigned project. Exact case-insensitive matches take precedence over partial matches. Ambiguous matches return choices.
 - `GET /api/meetings/{runtime_session_id}/project/resources` lists saved links.
 - `GET /api/meetings/{runtime_session_id}/project/resource?resource_type=github&resource_key=source-code` returns the approved GitHub resource with status `ok`. Omitting the key returns `ambiguous` with choices if multiple links have the requested type.
 - `GET /api/meetings/{runtime_session_id}/project/profiles?query=engineer&limit=10` searches human profiles associated with that project.

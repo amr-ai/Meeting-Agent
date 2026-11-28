@@ -9,6 +9,8 @@ from uuid import UUID
 
 import asyncpg
 
+from app.storage.catalog_sql import MAX_CATALOG_ROWS
+
 log = logging.getLogger(__name__)
 
 PROJECT_FIELDS = 'id,name,description,links,created_at,updated_at'
@@ -39,6 +41,14 @@ def decode(row):
         if field in result:
             result[field] = json.loads(result[field])
     return result
+
+
+def catalog_text_match(fields, parameter):
+    terms = f"trim(regexp_replace(lower(${parameter}::text), '[^[:alnum:]]+', ' ', 'g'))"
+    searchable = f"' ' || regexp_replace(lower({fields}), '[^[:alnum:]]+', ' ', 'g')"
+    return f'''({terms} <> '' AND NOT EXISTS (
+        SELECT 1 FROM unnest(string_to_array({terms}, ' ')) AS term
+        WHERE strpos({searchable}, ' ' || term)=0))'''
 
 
 class PostgresRepository:
@@ -73,8 +83,8 @@ class PostgresRepository:
             raise UnsafeDatabaseRole('Use the dedicated non-owner meeting database role')
 
     @asynccontextmanager
-    async def transaction(self):
-        async with self.pool.acquire(timeout=5) as conn, conn.transaction():
+    async def transaction(self, *, readonly=False, isolation=None):
+        async with self.pool.acquire(timeout=5) as conn, conn.transaction(readonly=readonly, isolation=isolation):
             await conn.execute("SELECT set_config('meeting_app.owner_id', $1, true)", str(self.owner_id))
             yield conn
 
@@ -92,10 +102,79 @@ class PostgresRepository:
 
     async def search_projects(self, name):
         async with self.transaction() as conn:
-            rows = await conn.fetch('''SELECT name,description,links,lower(name)=lower($2) AS exact
-                FROM meeting_app.projects WHERE owner_id=$1 AND strpos(lower(name),lower($2))>0
+            match = catalog_text_match('name', 2)
+            rows = await conn.fetch(f'''SELECT name,description,links,lower(name)=lower($2) AS exact
+                FROM meeting_app.projects WHERE owner_id=$1 AND (strpos(lower(name),lower($2))>0 OR {match})
                 ORDER BY exact DESC,lower(name),id LIMIT 6''', self.owner_id, name)
         return [decode(row) for row in rows]
+
+    async def mentioned_projects(self, utterance):
+        async with self.transaction() as conn:
+            rows = await conn.fetch('''SELECT name,description,links,false AS exact
+                FROM meeting_app.projects
+                CROSS JOIN LATERAL (SELECT trim(regexp_replace(lower(name), '[^[:alnum:]]+', ' ', 'g'))
+                    AS phrase) AS project_name
+                WHERE owner_id=$1 AND length(project_name.phrase)>=3
+                  AND strpos(' ' || regexp_replace(lower($2), '[^[:alnum:]]+', ' ', 'g') || ' ',
+                      ' ' || project_name.phrase || ' ')>0
+                ORDER BY lower(name),id LIMIT 6''', self.owner_id, utterance)
+        return [decode(row) for row in rows]
+
+    async def catalog_snapshot(self):
+        async with self.transaction(readonly=True, isolation='repeatable_read') as conn:
+            project_rows = await conn.fetch(f'''SELECT {PROJECT_FIELDS} FROM meeting_app.projects
+                WHERE owner_id=$1 LIMIT $2''', self.owner_id, MAX_CATALOG_ROWS + 1)
+            profile_rows = await conn.fetch('''SELECT id,name,role,project_ids,created_at,updated_at
+                FROM meeting_app.profiles WHERE owner_id=$1 LIMIT $2''', self.owner_id, MAX_CATALOG_ROWS + 1)
+        if max(len(project_rows), len(profile_rows)) > MAX_CATALOG_ROWS:
+            return None
+        return [decode(row) for row in project_rows], profile_rows
+
+    async def query_catalog(self, *, entity, operation, text, project, resource_type, sort, limit, include_links):
+        # Only application-selected SQL fragments are interpolated. Every filter value is bound.
+        args = [self.owner_id]
+        filters = ['item.owner_id=$1']
+        if entity == 'projects':
+            table = 'meeting_app.projects'
+            fields = 'item.name,left(item.description,400) AS description'
+            search_fields = "item.name || ' ' || item.description"
+            if resource_type:
+                args.append(resource_type)
+                link_filter = f"WHERE resource->>'type'=${len(args)}"
+                filters.append(f'EXISTS (SELECT 1 FROM jsonb_array_elements(item.links) AS resource {link_filter})')
+            else:
+                link_filter = ''
+            if include_links:
+                fields += f''',COALESCE((SELECT jsonb_agg(resource ORDER BY position)
+                    FROM jsonb_array_elements(item.links) WITH ORDINALITY AS link(resource,position)
+                    {link_filter}),'[]'::jsonb) AS links'''
+        else:
+            table = 'meeting_app.profiles'
+            fields = 'item.name,item.role'
+            search_fields = "item.name || ' ' || item.role"
+            if project:
+                args.append(project)
+                match = catalog_text_match('project.name', len(args))
+                filters.append(f'''EXISTS (SELECT 1 FROM meeting_app.projects AS project
+                    WHERE project.owner_id=item.owner_id AND project.id=ANY(item.project_ids) AND {match})''')
+        if text:
+            args.append(text)
+            filters.append(catalog_text_match(search_fields, len(args)))
+        source = f'FROM {table} AS item WHERE ' + ' AND '.join(filters)
+        async with self.transaction(readonly=True) as conn:
+            if operation == 'count':
+                total = await conn.fetchval(f'SELECT count(*) {source}', *args)
+                return {'status': 'ok', 'entity': entity, 'operation': operation, 'total': total}
+            order = {'name': 'lower(item.name)', 'newest': 'item.created_at DESC',
+                     'oldest': 'item.created_at ASC'}[sort]
+            args.append(limit)
+            rows = await conn.fetch(f'''SELECT {fields},count(*) OVER () AS total {source}
+                ORDER BY {order},item.id LIMIT ${len(args)}''', *args)
+        records = [decode(row) for row in rows]
+        total = records[0]['total'] if records else 0
+        for record in records:
+            del record['total']
+        return {'status': 'ok', 'entity': entity, 'operation': operation, 'total': total, 'records': records}
 
     async def save_project(self, name, description, links, project_id=None):
         async with self.transaction() as conn:

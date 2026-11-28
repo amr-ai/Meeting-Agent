@@ -12,12 +12,11 @@ import httpx
 
 from app.browser.presentation import MAX_CHANNELS, Presentation
 from app.browser.sandbox import BrowserDenied
-from app.meeting.chat.models import ENDED
+from app.meeting.chat.models import ADMITTED, ENDED
 
 VIEWER_SECONDS = 25
 BOOTSTRAP_SECONDS = 75
 PROVIDER_SECONDS = 22
-IN_CALL = {'in_call_recording', 'in_call_not_recording', 'in_call_recording_permission_denied'}
 REMOTE_PAGE = '/presentation/recall'
 REMOTE_SOCKET = '/ws/presentation/recall'
 
@@ -103,7 +102,7 @@ class RecallScreenShares:
         # Read the transport's live state last, before reserving the share.
         row = await self.store.get(str(sid))
         if (self.closed or sid in self.ending or demo is not None or not row or not archive
-                or row['mode'] != 'meeting' or row['status'] not in IN_CALL or row['expires'] <= time.time()
+                or row['mode'] != 'meeting' or row['status'] not in ADMITTED or row['expires'] <= time.time()
                 or archive['id'] != str(canonical) or archive['platform'] != 'google_meet'):
             raise BrowserDenied('Screen sharing requires an active Google Meet bot in this meeting')
         try:

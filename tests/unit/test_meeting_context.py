@@ -72,6 +72,19 @@ async def test_incremental_metadata_updates_do_not_replay_native_conversation(se
         await link.apply({**payload, 'cursor': 2})
         assert agent.updates == 1
         assert link.cursor == 2
+        posted = {**payload, 'cursor': 2, 'browser_chat_link': 'single'}
+        await link.apply(posted)
+        browser_update = agent.chat_ctx.items[-1].text_content
+        assert 'not a request to speak' in browser_update
+        assert '"browser_chat_reference_not_a_request": {"latest_link_message": "single"}' in browser_update
+        await link.apply(posted)
+        assert agent.updates == 2
+        agent.is_speaking = True
+        await link.apply({**posted, 'browser_chat_link': 'multiple'})
+        assert agent.updates == 2
+        agent.is_speaking = False
+        await link.apply({**posted, 'browser_chat_link': 'multiple'})
+        assert '"latest_link_message": "multiple"' in agent.chat_ctx.items[-1].text_content
 
 
 async def test_conversation_journal_contains_no_provider_credentials(settings):

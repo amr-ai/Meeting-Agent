@@ -1,4 +1,5 @@
 """Trusted local catalog and session-scoped, read-only worker endpoints."""
+import asyncio
 import json
 import logging
 import re
@@ -12,6 +13,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from app.storage.catalog_sql import run_catalog_sql
 from app.storage.postgres import ProjectInUse, UnknownProject, UnsafeDatabaseRole
 
 log = logging.getLogger(__name__)
@@ -80,6 +82,25 @@ class ProjectInput(CatalogInput):
     @classmethod
     def validate_links(cls, links):
         return unique_links(links)
+
+
+class ProjectUtterance(CatalogInput):
+    utterance: str = Field(min_length=1, max_length=500)
+
+
+class CatalogQuery(CatalogInput):
+    entity: Literal['projects', 'profiles']
+    operation: Literal['count', 'list']
+    text: str = Field(default='', max_length=160)
+    project: str = Field(default='', max_length=160)
+    resource_type: ResourceType | None = None
+    sort: Literal['name', 'newest', 'oldest'] = 'name'
+    limit: int = Field(default=8, ge=1, le=15)
+    include_links: bool = False
+
+
+class CatalogSQL(CatalogInput):
+    sql: str = Field(min_length=1, max_length=4_000)
 
 
 class ProfileInput(CatalogInput):
@@ -241,6 +262,39 @@ def register_project_routes(app, local_dashboard, authorized):
     async def project_resources(sid: UUID):
         result = await current_project(sid)
         return {'resources': result['project']['links'] if result['project'] else []}
+
+    @worker.get('/project/lookup')
+    async def lookup_project(sid: UUID, name: str = Query(min_length=1, max_length=160)):
+        repo, _ = await scope(str(sid))
+        name = name.strip()
+        if not name:
+            raise HTTPException(422, 'Enter a project name')
+        async with database_request():
+            return resolve_named_project(await repo.search_projects(name))
+
+    @worker.post('/project/lookup')
+    async def lookup_mentioned_project(sid: UUID, body: ProjectUtterance):
+        repo, _ = await scope(str(sid))
+        async with database_request():
+            return resolve_named_project(await repo.mentioned_projects(body.utterance))
+
+    @worker.post('/catalog/query')
+    async def query_catalog(sid: UUID, body: CatalogQuery):
+        repo, _ = await scope(str(sid))
+        if (body.entity == 'projects' and body.project
+                or body.entity == 'profiles' and (body.resource_type or body.include_links)):
+            raise HTTPException(422, 'The selected filter does not apply to this catalog')
+        async with database_request():
+            return await repo.query_catalog(**body.model_dump())
+
+    @worker.post('/catalog/sql')
+    async def query_catalog_sql(sid: UUID, body: CatalogSQL):
+        repo, _ = await scope(str(sid))
+        async with database_request():
+            snapshot = await repo.catalog_snapshot()
+        if snapshot is None:
+            return {'status': 'catalog_too_large'}
+        return await asyncio.to_thread(run_catalog_sql, body.sql, *snapshot)
 
     @worker.get('/project/resource')
     async def resolve_resource(sid: UUID, resource_type: ResourceType,

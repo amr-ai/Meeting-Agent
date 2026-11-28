@@ -1,5 +1,6 @@
 """Bind private browser sessions to existing meeting and project authorization."""
 import asyncio
+import re
 import time
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -8,6 +9,35 @@ from app.browser.sandbox import BrowserDenied, ResourceScope, fetch_document
 from app.browser.session import BrowserSession, Snapshot
 from app.meeting.chat.models import ENDED, QUIESCED
 from app.meeting.project_api import resolve_named_project, resolve_project_resource
+from app.storage.chat_repository import ChatRepository
+
+CHAT_URL = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
+
+
+def recent_link_groups(messages):
+    for message in reversed(messages):
+        if message['direction'] != 'incoming' and message['delivery_status'] not in {'accepted', 'observed'}:
+            continue
+        urls = list(dict.fromkeys(match.rstrip('.,;!؟،)]}') for match in CHAT_URL.findall(message['content'])))
+        if urls:
+            yield urls
+
+
+def posted_link(messages, requested=''):
+    for urls in recent_link_groups(messages):
+        if requested:
+            if requested in urls:
+                return requested
+        else:
+            if len(urls) != 1:
+                raise BrowserDenied('The latest chat message has multiple links. Ask which link to open.')
+            return urls[0]
+    raise BrowserDenied('No matching link was received in the current meeting chat')
+
+
+async def chat_link_state(store, sid):
+    latest = next(recent_link_groups(await ChatRepository(store).history(str(sid), limit=20)), [])
+    return 'none' if not latest else 'single' if len(latest) == 1 else 'multiple'
 
 
 def github_scope(project: dict | None, resource_key: str | None = None) -> ResourceScope:
@@ -88,6 +118,21 @@ class BrowserSessions:
         if url:
             scope.authorize(url)
         return await self._session(canonical, scope, replace=bool(project_name or resource_key))
+
+    async def open_chat(self, store, repository, sid: UUID, canonical: UUID, project_id: UUID | None, url: str):
+        target = posted_link(await ChatRepository(store).history(str(sid), limit=20), url)
+        projects = [await repository.project(project_id)] if project_id else await repository.projects()
+        for project in projects:
+            for link in project['links'] if project else ():
+                if link['type'] != 'github':
+                    continue
+                try:
+                    scope = github_scope({'links': [link]})
+                    destination = scope.authorize(target)
+                except BrowserDenied:
+                    continue
+                return await self._session(canonical, scope, replace=True), destination
+        raise BrowserDenied('The chat link is outside the approved GitHub resources for this meeting')
 
     def current(self, canonical: UUID) -> BrowserSession:
         browser = self._sessions.get(canonical)

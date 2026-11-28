@@ -543,12 +543,16 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
     @app.get('/api/meetings/{sid}/live-context', dependencies=[Depends(authorized)])
     async def live_context(sid: str, after: int = 0):
-        await meeting(sid)
+        current = await meeting(sid)
         if after < 0:
             raise HTTPException(422, 'Cursor must be nonnegative')
         data = await app.state.store.live_context(sid, after)
         if s.screen_enabled:
             data['visual_context'] = app.state.store.screen_context(sid)
+        if app.state.browser_voice is not None and current['mode'] == 'meeting':
+            browser_link = await app.state.browser_voice.chat_link_context(UUID(sid))
+            if browser_link is not None:
+                data['browser_chat_link'] = browser_link
         return data
 
     @app.post('/api/meetings/{sid}/conversation', dependencies=[Depends(authorized)])

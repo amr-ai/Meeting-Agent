@@ -2,6 +2,8 @@
 
 The meeting has one logical UUID. Each Recall bot and LiveKit room has its own runtime session ID. The local SQLite database reserves the meeting before a Recall create request. Run one backend against that database. Drain active M5 meetings before starting M6.
 
+Khaled, Mariam, Youssef, and Adam use the same project browser and Google Meet sharing tools when enabled. The current bot owns the share. After a handoff, the replacement can inspect the retained page and start a new share on its own bot when asked.
+
 ## Run the local demonstration on Windows
 
 Run from the repository root. The demo uses Chromium and Playwright MCP with simulated Recall, LiveKit, Gemini tool input, and presentation viewer acknowledgments. The database and the project registration use fixtures. The demo does not start a meeting or connect to a provider account.
@@ -28,7 +30,7 @@ try {
 }
 ```
 
-The demo opens the registered repository as Adam, starts simulated sharing, and navigates to a section. It uses current spoken-tool evidence to request Mariam. It checks that Adam stops sharing and leaves before Mariam's bot is created, then checks the restored page, browser revision, and conversation. It authorizes a simulated answer from Mariam, resumes sharing explicitly, switches to Youssef, and checks cleanup.
+The demo opens the registered repository as Adam, starts simulated sharing, and navigates to a section. It uses current spoken-tool evidence to request Mariam and verifies that Adam stops sharing and leaves before her bot is created. Mariam, Youssef, and Khaled each recover the conversation and browser session, inspect the page, and explicitly start and stop sharing from their own bot. The demo verifies rendered browser updates, one bot at a time, and resource cleanup.
 
 ## What the dashboard shows
 

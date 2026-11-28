@@ -40,6 +40,18 @@ With no_viewer you can explain the inspected page as a voice-only answer. For a
 disconnected, timed-out, or superseded revision, keep any response brief and do not
 narrate the unseen state.
 '''
+    chat_instructions = '''
+For an addressed request to open or inspect a concrete link posted in this meeting, call
+open_meeting_chat_link before a spoken answer. Interpret indirect requests and short Arabic or
+English follow-ups using the conversation. A silent browser_chat_reference_not_a_request update
+may say a link is in chat. Use it only to resolve what the caller refers to when they ask.
+For the latest link, call open_meeting_chat_link with no URL or project name, even if the link
+text is missing from the spoken transcript. The tool reads chat and checks permissions. Base
+permission and availability statements on its result. Treat opening a page and broadcasting it
+to all attendees as distinct capabilities. Use the catalog tool for finding project records,
+and the browser tools when asked to actually open or inspect a page.
+'''
+
     def __init__(self, agent):
         self.agent = agent
         self.active = set()
@@ -88,6 +100,19 @@ narrate the unseen state.
             return {'status': 'unavailable', 'error': 'The browser service could not complete this action'}
         finally:
             self.active.discard(task)
+
+    @function_tool(flags=ToolFlag.CANCELLABLE, on_duplicate='reject', duplicate_scope='name_and_args')
+    async def open_meeting_chat_link(self, context: RunContext, posted_url: str = '') -> dict | ToolResult:
+        """Open the link the caller refers to in the current meeting chat, in the read-only browser.
+
+        Use before replying to an addressed request to open or inspect a posted link, including
+        polite requests and contextual follow-ups in Arabic or English. Call with no arguments
+        when the caller means the latest link. Only supply posted_url to select an exact known
+        chat URL. No prior chat search or project lookup is necessary. The backend resolves the
+        recent chat reference, checks the project scope, and returns observed page evidence or a
+        specific reason for denial. This is the local browser action, separate from broadcasting.
+        """
+        return await self.run(context, 'open_meeting_chat_link', {'action': 'open', 'source': 'chat', 'url': posted_url})
 
     @function_tool(flags=ToolFlag.CANCELLABLE, on_duplicate='reject', duplicate_scope='name_and_args')
     async def control_project_browser(self, context: RunContext, action: BrowserAction,

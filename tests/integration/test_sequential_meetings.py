@@ -19,7 +19,7 @@ from app.meeting import sequential
 from scripts.browser_demo import live_processes, process_sample
 from tests.integration.test_api import FakeLiveKit, FakeRecall
 from tests.integration.test_browser_voice import HTML, browser_action
-from tests.unit.test_recall_screenshare import enabled, heard, voice_agent
+from tests.unit.test_recall_screenshare import enabled, heard, tool_context, voice_agent
 from tests.unit.test_security import signed_headers
 
 ORIGIN = 'http://127.0.0.1'
@@ -49,7 +49,8 @@ class RecallSimulation(FakeRecall):
         self.max_bots = max(self.max_bots, active + 1)
         assert self.max_bots == 1
         bot = str(uuid4())
-        self.bots[bot] = ['joining_call', 'in_waiting_room' if bot_name in self.lobby else 'in_call_recording']
+        admitted = 'recording_permission_allowed' if bot_name == 'Khaled' else 'in_call_recording'
+        self.bots[bot] = ['joining_call', 'in_waiting_room' if bot_name in self.lobby else admitted]
         return {'id': bot}
 
     async def leave(self, bot):
@@ -146,7 +147,8 @@ async def test_each_persona_handoff_preserves_one_bot(meeting_app, persona, targ
     accepted = response.json()
     assert not accepted['joined'] and accepted['meeting_id'] == first['meeting_id']
     next_sid = accepted['replacement_id']
-    await until(lambda: state(client, auth, next_sid, 'in_call_recording'))
+    await until(lambda: state(client, auth, next_sid,
+                              'recording_permission_allowed' if target == 'khaled' else 'in_call_recording'))
     await until(lambda: no_pending(app))
     assert lk.rooms == {next_sid}
     assert recall.calls == [('create', PERSONAS[persona].name), ('leave', bot),
@@ -344,16 +346,40 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         await supervise_once(app, settings)
         assert (await client.post(f'/api/meetings/{sid}/conversation', headers=auth, json={
             'event_key': 'context-before-switch', 'role': 'user', 'text': 'The agreed target is Friday.'})).status_code == 200
-        page = await browser_action(client, auth, sid, 'open', project_name='Meeting Agent')
+        adam = voice_agent(settings, client, sid)
+        heard(adam, 'open-repository', 'Adam, open the Meeting Agent repository.')
+        page = (await adam.browser_tools.control_project_browser(tool_context('open-repository'),
+            'open', project_name='Meeting Agent')).output
         assert page['page']['url'] == REPO
-        start = await client.post(f'/api/meetings/{sid}/screen-share/start', headers=auth)
-        assert start.json()['state'] == 'STARTING'
+
+        async def share(agent, action, expected):
+            command = f'{agent.persona.name}, please {action} sharing the browser with the meeting.'
+            heard(agent, f'{agent.persona.key}-{action}', command)
+            tool = (agent.recall_share_tools.start_screen_share if action == 'start'
+                    else agent.recall_share_tools.stop_screen_share)
+            result = await tool(tool_context(f'{agent.persona.key}-{action}-share'), command, True)
+            assert result.output['state'] == expected, result.output
+
+        await share(adam, 'start', 'STARTING')
         canonical = UUID(original['meeting_id'])
         browser = app.state.browser_sessions.current(canonical)
         display = app.state.presentations.channels[canonical]
         viewer = display.connect(UUID(sid), remote=True)
         assert viewer
-        prior_revision = display.latest.revision
+        async def render_update(operation, viewer):
+            prior_revision = display.latest.revision
+            pending_action = asyncio.create_task(operation)
+
+            async def next_frame():
+                if pending_action.done():
+                    pytest.fail(f'Browser action completed before rendering: {pending_action.result()}')
+                return display.latest if display.latest.revision > prior_revision and display.latest.packet else None
+
+            frame = await until(next_frame, seconds=20)
+            viewer.sent = frame.revision
+            assert display.ack(viewer, frame.revision, 0)
+            return await pending_action
+
         section = '#setup'
         if live_page:
             assert any('Quick start' in heading['text'] for heading in page['page']['headings'])
@@ -363,17 +389,7 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         else:
             action = 'click'
             kwargs = {'link_text': 'Quick start (Windows)'}
-        navigation = asyncio.create_task(browser_action(client, auth, sid, action, **kwargs))
-
-        async def next_frame():
-            if navigation.done() and not navigation.result().get('page'):
-                pytest.fail(str(navigation.result().get('error') or navigation.result().get('presentation')))
-            return display.latest if display.latest.revision > prior_revision and display.latest.packet else None
-
-        frame = await until(next_frame, seconds=20)
-        viewer.sent = frame.revision
-        assert display.ack(viewer, frame.revision, 0)
-        navigated = await navigation
+        navigated = await render_update(browser_action(client, auth, sid, action, **kwargs), viewer)
         assert navigated['presentation']['status'] == 'rendered'
         assert navigated['page']['url'].endswith(section)
         version = browser.version
@@ -383,7 +399,6 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         pending = asyncio.create_task(asyncio.Event().wait())
         pending_key = (UUID(sid), uuid4())
         app.state.browser_voice.pending[pending_key] = pending
-        adam = voice_agent(settings, client, sid)
         command = 'يا آدم، اطلع من الميتنج ودخل مريم مكانك'
         heard(adam, 'switch-1', command)
         before = time.perf_counter()
@@ -412,19 +427,52 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         assert (await client.post(f"/api/meetings/{mariam['id']}/conversation", headers=auth, json={
             'event_key': 'simulated-mariam-answer', 'role': 'assistant', 'speaker': 'Mariam',
             'text': 'اتفقنا على يوم الجمعة.'})).status_code == 200
-        resumed = await client.post(f"/api/meetings/{mariam['id']}/screen-share/start", headers=auth)
-        assert resumed.json()['state'] == 'STARTING'
-        assert ('share_started', mariam['bot_id']) in recall.calls
         before = time.perf_counter()
-        assert (await switch(client, auth, mariam['id'], 'youssef')).status_code == 202
-        await until(lambda: no_pending(app))
-        second_switch_ms = (time.perf_counter() - before) * 1000
-        assert (await app.state.store.logical_group(sid))[-1]['persona'] == 'youssef'
-        assert recall.max_bots == 1 and len(recall.bots) == 3
+        for persona, target in [('mariam', 'youssef'), ('youssef', 'khaled'), ('khaled', None)]:
+            row = (await app.state.store.logical_group(sid))[-1]
+            assert row['persona'] == persona
+            agent = voice_agent(settings, client, row['id'], persona=persona)
+            await agent.restore_meeting_context()
+            assert any('Friday' in (item.text_content or '') for item in agent.chat_ctx.items)
+            assert app.state.browser_sessions.current(canonical) is browser and browser.version == version
+            await share(agent, 'start', 'STARTING')
+            assert recall.calls[-1] == ('share_started', row['bot_id'])
+            viewer = display.connect(UUID(row['id']), remote=True)
+            assert viewer and display.latest.packet
+            viewer.sent = display.latest.revision
+            assert display.ack(viewer, viewer.sent, 0)
+            heard(agent, f'{persona}-read', f'{agent.persona.name}, explain the current page.')
+            inspected = (await agent.browser_tools.control_project_browser(tool_context(f'{persona}-read'),
+                'read')).output
+            assert inspected['page']['url'].endswith(section) and inspected['page']['excerpt']
+            assert inspected['presentation']['status'] == 'rendered'
+            assert agent.gate.decide()[0]
+            if persona != 'khaled':
+                operation = 'scroll' if persona == 'mariam' else 'highlight'
+                arguments = ({'pixels': 180} if operation == 'scroll'
+                             else {'ref': inspected['page']['headings'][0]['ref'], 'version': version})
+                heard(agent, f'{persona}-update', f'{agent.persona.name}, {operation} the page.')
+                update = agent.browser_tools.control_project_browser(tool_context(f'{persona}-update'),
+                    operation, **arguments)
+                updated = (await render_update(update, viewer)).output
+                assert updated['presentation']['status'] == 'rendered'
+                assert updated['page']['url'].endswith(section) and updated['page']['version'] != version
+                version = updated['page']['version']
+            await share(agent, 'stop', 'IDLE')
+            assert recall.calls[-1] == ('share_stopped', row['bot_id'])
+            assert viewer.revoked and row['id'] in lk.rooms
+            if target:
+                assert (await switch(client, auth, row['id'], target)).status_code == 202
+                await until(lambda: no_pending(app))
+                assert recall.calls.index(('departed', row['bot_id'])) < recall.calls.index(
+                    ('create', PERSONAS[target].name))
+        remaining_ms = (time.perf_counter() - before) * 1000
+        assert recall.max_bots == 1 and len(recall.bots) == 4
+        assert repo.search_projects.await_count >= 1
         assert (await client.post(f'/api/meetings/{sid}/leave', headers=auth)).status_code == 200
         assert not lk.rooms and not app.state.browser_sessions._sessions
         assert not app.state.recall_shares.shares and not app.state.presentations.channels
     assert not live_processes(processes)
     source = 'public GitHub' if live_page else 'fixture'
     print(f'M6 demo ({source}) ms: browser+share+navigation={browser_ms:.0f}; '
-          f'Adam-to-Mariam={first_switch_ms:.0f}; Mariam-to-Youssef={second_switch_ms:.0f}')
+          f'Adam-to-Mariam={first_switch_ms:.0f}; remaining persona checks={remaining_ms:.0f}')

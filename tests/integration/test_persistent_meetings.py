@@ -117,6 +117,51 @@ def test_dashboard_crud_scoped_resource_lookup_and_opt_in(settings, postgres_dsn
         standalone = response.json()
         current = client.get(f"/api/meetings/{standalone['id']}/project", headers=auth).json()
         assert current['project'] is None and current['meeting_id'] == standalone['meeting_id']
+        lookup = f"/api/meetings/{standalone['id']}/project/lookup"
+        assert client.get(lookup, params={'name': 'Meeting Agent'}).status_code == 401
+        other = client.post('/api/dashboard/projects', headers=LOCAL, json={'name': 'Meeting Agent Web'})
+        assert other.status_code == 201
+        exact = client.get(lookup, headers=auth, params={'name': ' meeting agent '}).json()
+        assert exact == {'status': 'ok', 'project': project}
+        ambiguous = client.get(lookup, headers=auth, params={'name': 'Meeting'}).json()
+        assert ambiguous['status'] == 'ambiguous'
+        assert [choice['name'] for choice in ambiguous['choices']] == ['Meeting Agent', 'Meeting Agent Web']
+        assert client.get(lookup, headers=auth, params={'name': '%'}).json() == {'status': 'not_found'}
+        mention = {'utterance': 'هات رابط Meeting-Agent من قاعدة البيانات'}
+        assert client.post(lookup, json=mention).status_code == 401
+        assert client.post(lookup, headers=auth, json=mention).json() == exact
+        assert client.post(lookup, headers=auth, json={'utterance': 'ابحث في قاعدة البيانات'}).json() == {
+            'status': 'not_found',
+        }
+        catalog = f"/api/meetings/{standalone['id']}/catalog/query"
+        count = {'entity': 'projects', 'operation': 'count'}
+        assert client.post(catalog, json=count).status_code == 401
+        assert client.post(catalog, headers=auth, json={**count, 'sql': 'SELECT 1'}).status_code == 422
+        assert client.post(catalog, headers=auth, json=count).json() == {'status': 'ok', 'total': 2, **count}
+        assert client.post(catalog, headers=auth, json={**count, 'text': 'No such project'}).json()['total'] == 0
+        first_page = {'entity': 'projects', 'operation': 'list', 'limit': 1, 'text': 'Meet Agen', 'sort': 'newest'}
+        listed = client.post(catalog, headers=auth, json=first_page).json()
+        assert listed['total'] == 2 and [row['name'] for row in listed['records']] == ['Meeting Agent Web']
+        github = {**first_page, 'text': 'updated desc', 'resource_type': 'github', 'include_links': True}
+        links = client.post(catalog, headers=auth, json=github).json()
+        assert links['total'] == 1 and links['records'][0]['links'] == [LINKS[0]]
+        profiles = {'entity': 'profiles', 'operation': 'list', 'text': 'eng', 'project': 'meet agen'}
+        matched = client.post(catalog, headers=auth, json=profiles).json()
+        assert matched['records'] == [{'name': 'Human Tester', 'role': 'Engineer'}]
+        sql_route = f"/api/meetings/{standalone['id']}/catalog/sql"
+        statement = {'sql': '''SELECT p.name, count(DISTINCT pp.profile_id) AS people, count(l.url) AS links
+            FROM projects p JOIN profile_projects pp ON pp.project_id=p.id
+            JOIN project_links l ON l.project_id=p.id AND l.type='github'
+            GROUP BY p.id HAVING COUNT(l.url) > 0 ORDER BY people DESC'''}
+        assert client.post(sql_route, json=statement).status_code == 401
+        assert client.post(f'/api/meetings/{uuid4()}/catalog/sql', headers=auth, json=statement).status_code == 404
+        assert client.post(sql_route, headers=auth, json=statement).json() == {
+            'status': 'ok', 'columns': ['name', 'people', 'links'], 'rows': [['Meeting Agent', 1, 1]],
+            'truncated': False,
+        }
+        assert client.post(sql_route, headers=auth, json={'sql': 'SELECT info FROM profiles'}).json() == {
+            'status': 'invalid_query',
+        }
         client.portal.call(eventually, lambda: app.state.archive_repository.meeting_exists(UUID(current['meeting_id'])))
         assert client.delete(f'/api/dashboard/projects/{project_id}', headers=LOCAL).status_code == 200
         assert client.get('/api/dashboard/profiles').json()['profiles'][0]['project_ids'] == []
@@ -132,6 +177,12 @@ async def test_database_role_enforces_isolation_and_there_are_four_tables(postgr
     await second.open()
     try:
         project = await first.save_project('First owner', '', LINKS)
+        assert not await second.search_projects('First owner')
+        assert not await second.mentioned_projects('look up First owner')
+        foreign_count = await second.query_catalog(entity='projects', operation='count', text='',
+            project='', resource_type=None, sort='name', limit=8, include_links=False)
+        assert foreign_count['total'] == 0
+        assert await second.catalog_snapshot() == ([], [])
         assert await second.project(project['id']) is None
         assert await second.save_project('Denied', '', [], project['id']) is None
         assert not await second.delete_project(project['id'])

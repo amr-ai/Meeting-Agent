@@ -12,6 +12,7 @@ from livekit.agents.llm import ToolContext
 from livekit.plugins.google.utils import create_tools_config
 
 from app.agent.gating import ResponseGate
+from app.agent.personas import PERSONAS
 from app.agent.worker import MeetingAgent
 from app.browser.presentation import Presentations
 from app.browser.recall_share import RecallScreenShares, https_origin
@@ -216,10 +217,10 @@ def test_public_viewer_requires_bare_https_origin(value):
     assert https_origin(value) is None
 
 
-def voice_agent(settings, http, sid, mode='meeting'):
-    gate = ResponseGate('Adam,آدم', followup_until_stop=True)
+def voice_agent(settings, http, sid, mode='meeting', *, persona='adam'):
+    gate = ResponseGate(PERSONAS[persona].names, followup_until_stop=True)
     agent = MeetingAgent(settings, gate, Telemetry(str(sid), settings.latency_path), http, str(sid),
-                         mode, persona='adam')
+                         mode, persona=persona)
     agent.native_tool_replies = True
     agent.native_tool_model = SimpleNamespace(register_native_tool=lambda *_: True)
     return agent

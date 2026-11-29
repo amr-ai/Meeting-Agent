@@ -116,6 +116,7 @@ catalog. Restart the services after changing `.env`.
 | Voice-controlled browsing | Open/read/click/scroll/highlight/tabs and open chat links by voice | + `BROWSER_VOICE_ENABLED` | [Browser voice](docs/BROWSER_VOICE.md) |
 | Local presentation viewer | Mirror the browser viewport and wait for a rendered-frame acknowledgment | + `BROWSER_PRESENTATION_ENABLED` | [Presentation](docs/BROWSER_PRESENTATION.md) |
 | Outgoing Meet screen share | Broadcast that viewport into Google Meet via Recall `output_media` | + `RECALL_SCREENSHARE_ENABLED` and public HTTPS tunnel | [Recall screen sharing](docs/RECALL_SCREEN_SHARING.md) |
+| Dynamic presentations | Generate slides, diagrams, tables, charts, code visuals, and timelines in the same viewer | Local viewer setup + `DYNAMIC_PRESENTATIONS_ENABLED` | [Dynamic presentations](docs/DYNAMIC_PRESENTATIONS.md) |
 
 _Catalog SQL and chat-link opening are present in the current working tree but
 have not been committed yet; the other rows are in the commit history._

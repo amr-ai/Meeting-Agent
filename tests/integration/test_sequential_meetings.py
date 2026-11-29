@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from app.agent.gating import ResponseGate
 from app.agent.personas import PERSONAS
 from app.browser.sandbox import Document
+from app.browser.voice_api import PageTour
 from app.config.settings import ROOT
 from app.main import create_app, supervise_once
 from app.meeting import sequential
@@ -393,6 +394,8 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         assert navigated['presentation']['status'] == 'rendered'
         assert navigated['page']['url'].endswith(section)
         version = browser.version
+        title = next(heading['text'] for heading in navigated['page']['headings'] if 'Quick start' in heading['text'])
+        browser.tour = PageTour(navigated['page']['url'], (title,), acknowledged_version=version)
         browser_ms = (time.perf_counter() - opened) * 1000
         processes = set(process_sample()) - baseline
         # Simulate an outgoing tool still waiting for its result after the last safe frame.
@@ -419,6 +422,8 @@ async def test_chromium_persona_switch_demo(settings, monkeypatch):
         assert recovery['browser_context']['url'].endswith(section)
         assert recovery['browser_context']['recent_actions'][-1]['action'] == action
         assert recovery['browser_context']['last_display_revision'] == version
+        assert recovery['browser_context']['walkthrough']['section'] == title
+        assert recovery['browser_context']['walkthrough']['requires_explicit_resume']
         # Mock the Gemini boundary: explicitly addressed input authorizes a response
         # from Mariam, and its transcript is accepted under her new transport ID.
         gate = ResponseGate(PERSONAS['mariam'].names)

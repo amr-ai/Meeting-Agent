@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 from contextlib import suppress
 from pathlib import Path
@@ -22,6 +23,19 @@ TOOL_PARAMETERS = {
     'browser_close': {},
 }
 VIEWPORT = (1280, 720)
+_FOCUS_HEADING = """element => {
+  if (!/^H[1-6]$/.test(element.tagName) && element.getAttribute('role') !== 'heading')
+    return 'heading-outside-viewport';
+  element.scrollIntoView({block: 'start', behavior: 'instant'});
+  if (!element.checkVisibility({opacityProperty: true, visibilityProperty: true}))
+    return 'heading-outside-viewport';
+  const rect = element.getBoundingClientRect();
+  const x = Math.max(rect.left, 0) + 1;
+  const y = Math.max(rect.top, 0) + 1;
+  return x < Math.min(rect.right, innerWidth) && y < Math.min(rect.bottom, innerHeight)
+    && (element.contains(document.elementFromPoint(x, y)))
+    ? 'heading-in-viewport' : 'heading-outside-viewport';
+}"""
 
 
 def verified_tools(tools) -> tuple[str, ...]:
@@ -54,6 +68,12 @@ class PlaywrightMcp:
 
     async def discover(self):
         return await self._request(None, {}, 20)
+
+    async def focus_heading(self, ref: str):
+        # This is deliberately outside call() and its generic operation allowlist.
+        if not re.fullmatch(r'(?:f\d+)*e\d+', ref):
+            raise BrowserError('A snapshot heading reference is required')
+        return await self._request('browser_evaluate', {'target': ref, 'function': _FOCUS_HEADING}, 12)
 
     @property
     def stopped(self) -> bool:

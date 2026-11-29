@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     browser_voice_enabled: bool = False
     browser_voice_local_demo: bool = False
     browser_presentation_enabled: bool = False
+    dynamic_presentations_enabled: bool = False
     recall_screenshare_enabled: bool = False
     bridge_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     session_max_seconds: int = Field(default=7200, ge=600, le=14400)
@@ -111,6 +112,10 @@ class Settings(BaseSettings):
     @property
     def recall_screenshare_available(self) -> bool:
         return self.browser_presentation_available and self.recall_screenshare_enabled
+
+    @property
+    def dynamic_presentations_available(self) -> bool:
+        return self.browser_presentation_available and self.dynamic_presentations_enabled
 
     @model_validator(mode='after')
     def persistence_configuration(self):

@@ -115,6 +115,10 @@ def test_presentation_websocket_scope_ack_late_join_and_cleanup(presentation_app
             assert second > revision
             result = timeout.result(6)
             assert result['presentation']['status'] == 'timed_out' and 'page' not in result
+            evidence_only = client.portal.call(operation, 'read')
+            assert evidence_only['presentation']['status'] == 'timed_out'
+            assert evidence_only['page']['evidence_scope'] == 'semantic_snapshot'
+            assert 'Do not describe it as visible' in evidence_only['instruction']
         with client.websocket_connect(path, headers=origin) as rejoined:
             rejoined.send_json({'type': 'auth', 'token': ticket['token']})
             assert rejoined.receive_json()['type'] == 'ready'

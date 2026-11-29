@@ -38,6 +38,7 @@ async def test_browser_declaration_is_opt_in_and_has_only_typed_read_only_operat
         assert set(decl.parameters.properties['action'].enum) == {
             'open', 'read', 'click', 'scroll', 'highlight', 'clear_highlight', 'navigate', 'back',
             'list_tabs', 'open_tab', 'select_tab', 'close_tab', 'close',
+            'show_section', 'start_tour', 'resume_tour', 'pause_tour',
         }
         assert 'version' in decl.parameters.properties and 'javascript' not in decl.parameters.properties
         chat_decl = next(d for t in tools for d in t.function_declarations or () if d.name == 'open_meeting_chat_link')

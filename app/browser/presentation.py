@@ -47,6 +47,10 @@ class Presentation:
         self.ended = False
         self.remote_required = False
         self.remote_generation = 0
+        self.mode = 'browser'
+        self.deck = None
+        self.slide_index = 0
+        self.highlighted = 0
 
     def notify(self):
         event, self.changed = self.changed, asyncio.Event()
@@ -111,6 +115,7 @@ class Presentation:
 
     def end(self):
         self.clear('ended')
+        self.deck = None
         self.ended = True
         for viewer in self.viewers:
             viewer.revoked = True
@@ -193,7 +198,7 @@ class Presentations:
             for viewer in tuple(state.viewers):
                 if viewer.sid not in active:
                     state.disconnect(viewer)
-            if state.latest.packet and not state.changing:
+            if state.mode == 'browser' and state.latest.packet and not state.changing:
                 try:
                     sessions.current(canonical)
                 except BrowserDenied:

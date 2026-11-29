@@ -2,14 +2,16 @@ import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.browser.presentation import Presentations
 from app.browser.sandbox import BrowserDenied, Document
 from app.browser.service import BrowserSessions
+from app.browser.voice_api import BrowserCommand
 from app.config.settings import ROOT
 from app.main import create_app
 from app.storage.history import Enrollment
@@ -126,6 +128,91 @@ async def test_live_context_marks_chat_link_without_opening_or_exposing_chat(bro
         assert feed.json()['browser_chat_link'] == expected and ROOT_URL not in feed.text
     assert 'browser_chat_link' not in (await client.get(f'/api/meetings/{other}/live-context', headers=headers)).json()
     assert not app.state.browser_sessions._sessions
+
+
+async def test_chromium_walkthrough_requires_a_distinct_viewer_ack_for_each_heading(browser_api):
+    if not (ROOT / 'node_modules' / '@playwright' / 'mcp' / 'cli.js').is_file():
+        pytest.skip('Install the locked Node browser dependencies')
+    app, client, headers, _, _ = browser_api
+    app.state.browser_voice.presentations = Presentations()
+    sid = (await client.post('/api/browser-demo/session', headers=headers,
+                             json={'project_name': 'Example'})).json()['session_id']
+    # The setup heading starts well below the 720px viewport.
+    html = HTML.replace(b'<section id="setup">', b'<section><h2>Architecture</h2><p>Local notes.</p></section>'
+                        b'<section id="setup">')
+
+    async def reader(scope, url):
+        return Document(scope.authorize(url), html)
+
+    app.state.browser_sessions._reader = reader
+    before_browser = set(process_sample())
+    opened = await browser_action(client, headers, sid, 'open')
+    assert opened['status'] == 'ok', opened
+    browser_processes = set(process_sample()) - before_browser
+    assert browser_processes
+    controller = app.state.browser_voice
+    canonical = UUID(sid)
+    display = controller.presentations.channel(canonical)
+    unseen = await browser_action(client, headers, sid, 'start_tour')
+    assert unseen['tour']['paused'] and 'viewport' not in unseen
+    assert unseen['presentation']['status'] == 'no_viewer'
+    viewer = display.connect(canonical)
+
+    async def move(action, **kwargs):
+        before = display.latest.revision
+        task = asyncio.create_task(controller.execute(canonical, uuid4(), BrowserCommand(action=action, **kwargs)))
+        try:
+            async with asyncio.timeout(10):
+                while display.latest.revision == before and not task.done():
+                    notification = asyncio.create_task(display.changed.wait())
+                    try:
+                        await asyncio.wait({task, notification}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        notification.cancel()
+                        await asyncio.gather(notification, return_exceptions=True)
+            if task.done():
+                pytest.fail(f'Operation finished without publishing a new frame: {task.result()}')
+            assert display.latest.packet and not task.done()
+            assert not display.ack(viewer, before, 1)
+            assert not task.done()
+            viewer.sent = display.latest.revision
+            assert display.ack(viewer, display.latest.revision, 1)
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    first = await move('resume_tour')
+    assert first['viewport']['heading'] == 'Project overview'
+    assert first['page']['evidence_scope'] == 'semantic_snapshot'
+    assert first['tour']['count'] == 3
+    assert (await client.get(f'/api/meetings/{sid}/runtime-context')).status_code == 401
+    runtime = (await client.get(f'/api/meetings/{sid}/runtime-context', headers=headers)).json()
+    assert runtime['browser_open'] and runtime['walkthrough']['index'] == 1
+    second = await move('next_section', version=first['viewport']['version'])
+    assert second['viewport']['heading'] == 'Architecture'
+    stale = await browser_action(client, headers, sid, 'next_section', version=first['viewport']['version'])
+    assert stale['status'] == 'denied'
+    pause = await browser_action(client, headers, sid, 'pause_tour')
+    assert pause['paused']
+    resumed = await move('resume_tour')
+    assert resumed['viewport']['heading'] == 'Architecture'
+    third = await move('next_section', version=resumed['viewport']['version'])
+    assert third['viewport']['heading'] == 'Quick start (Windows)'
+    assert third['presentation']['revision'] > first['presentation']['revision']
+    finished = await browser_action(client, headers, sid, 'finish_tour', version=third['viewport']['version'])
+    assert finished['tour_complete']
+    for step in (first, second, resumed, third):
+        frame = step['presentation']
+        print(f"M8 {step['tour']['index']}: capture {frame['capture_ms']} ms, "
+              f"publish {frame['publish_ms']} ms, frame {frame['bytes']} bytes")
+    assert (await browser_action(client, headers, sid, 'close'))['closed']
+    for _ in range(10):
+        if not live_processes(browser_processes):
+            break
+        await asyncio.sleep(.1)
+    assert not live_processes(browser_processes)
 
 
 async def test_loopback_demo_and_actual_mcp_voice_actions(browser_api):

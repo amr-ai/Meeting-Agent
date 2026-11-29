@@ -309,7 +309,8 @@ async def test_local_tool_surface_is_preserved(settings):
         meeting_names = {tool.info.name for tool in meeting.tools}
         assert local_names == {'web_search', 'meeting_context', 'stop_speaking', 'switch_persona'}
         assert local_names <= meeting_names
-        assert len(meeting.tools) == 9
+        assert 'meeting_capabilities' in meeting_names
+        assert len(meeting.tools) == 10
 
 
 def test_same_provider_instant_with_different_iso_format_deduplicates():

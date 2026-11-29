@@ -58,17 +58,34 @@ export class AudioConnection {
   reconcile() {
     for (const participant of this.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
-        const selected = participant.identity === this.agentIdentity &&
-          participant.kind === ParticipantKind.AGENT && publication.source === Track.Source.Microphone &&
-          publication.kind === Track.Kind.Audio;
+        const selected = this.isAgentAudio(publication, participant);
         publication.setSubscribed(selected);
         if (selected && publication.track) this.attach(publication.track);
       }
     }
   }
+  isAgentAudio(publication, participant) {
+    return participant.identity === this.agentIdentity && participant.kind === ParticipantKind.AGENT &&
+      publication.kind === Track.Kind.Audio && (publication.source === Track.Source.Microphone ||
+        (publication.source === Track.Source.Unknown && publication.trackName === 'roomio_audio'));
+  }
+  watchAgentOutput(attempt = 0) {
+    if (this.closed || this.attached || this.outputWatchTimer) return;
+    if (attempt === 5) {
+      this.reportOutput('track_wait_timeout');
+      return;
+    }
+    this.outputWatchTimer = setTimeout(() => {
+      this.outputWatchTimer = null;
+      if (this.closed || this.attached) return;
+      this.reconcile();
+      this.watchAgentOutput(attempt + 1);
+    }, Math.min(1000 * 2 ** attempt, 8000));
+  }
   async attach(track) {
     if (track === this.attached) return this.tryPlayback();
     this.detachOutput();
+    clearTimeout(this.outputWatchTimer); this.outputWatchTimer = null;
     this.attached = track;
     this.audio.muted = false; this.audio.defaultMuted = false; this.audio.volume = 1;
     track.attach(this.audio);
@@ -148,25 +165,32 @@ export class AudioConnection {
       } catch { /* Ignore malformed non-media messages. */ }
     });
     this.room.on(RoomEvent.TrackPublished, () => this.reconcile());
-    this.room.on(RoomEvent.ParticipantConnected, () => this.reconcile());
-    this.room.on(RoomEvent.TrackSubscribed, (_track, _publication, participant) => {
-      if (participant.identity === this.agentIdentity) this.reconcile();
+    this.room.on(RoomEvent.ParticipantConnected, () => { this.reconcile(); this.watchAgentOutput(); });
+    this.room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      if (this.isAgentAudio(publication, participant)) this.attach(track);
+    });
+    this.room.on(RoomEvent.TrackSubscriptionFailed, (_sid, participant) => {
+      if (participant?.identity === this.agentIdentity) {
+        this.reportOutput('subscription_failed');
+        this.watchAgentOutput();
+      }
     });
     this.room.on(RoomEvent.ParticipantDisconnected, p => {
       if (p.identity === this.agentIdentity) {
         this.detachOutput();
         this.status('Voice agent reconnecting; microphone retained');
         this.recoverAgent();
+        this.watchAgentOutput();
       }
     });
     this.room.on(RoomEvent.TrackUnsubscribed, track => {
-      if (this.attached === track) this.detachOutput();
+      if (this.attached === track) { this.detachOutput(); this.watchAgentOutput(); }
     });
     this.room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
       if (this.room.canPlaybackAudio && this.audio.paused) this.resumePlayback();
     });
     this.room.on(RoomEvent.Reconnecting, () => this.status('Reconnecting'));
-    this.room.on(RoomEvent.Reconnected, () => { this.retry = 0; this.reconcile(); });
+    this.room.on(RoomEvent.Reconnected, () => { this.retry = 0; this.reconcile(); this.watchAgentOutput(); });
     this.room.on(RoomEvent.Disconnected, () => { if (!this.closed) this.recover(); });
     this.audio.addEventListener('playing', () => {
       if (this.attached && !this.audio.muted && this.audio.volume > 0) {
@@ -183,7 +207,7 @@ export class AudioConnection {
     await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
     if (this.closed) { await this.room.disconnect(); return; }
     await this.publishInput(); this.reconcile();
-    if (!this.attached) this.status('Listening — waiting for agent audio');
+    if (!this.attached) { this.status('Listening — waiting for agent audio'); this.watchAgentOutput(); }
   }
   async publishInput() {
     if (this.publishing) return this.publishing;
@@ -227,7 +251,7 @@ export class AudioConnection {
             await this.room.connect(data.server_url, data.participant_token, {autoSubscribe:false});
           }
           if (this.closed) { await this.room.disconnect(); return; }
-          await this.publishInput(); this.reconcile(); this.retry = 0; return;
+          await this.publishInput(); this.reconcile(); this.watchAgentOutput(); this.retry = 0; return;
         } catch (error) {
           if (error.terminal) { this.status('Session authorization ended'); await this.close(); return; }
           this.status('Reconnection failed; retrying');
@@ -238,6 +262,7 @@ export class AudioConnection {
   }
   async close() {
     this.closed = true; clearTimeout(this.timer); clearTimeout(this.agentTimer); clearInterval(this.healthTimer);
+    clearTimeout(this.outputWatchTimer); this.outputWatchTimer = null;
     this.detachOutput();
     this.probe?.close();
     this.stream?.getTracks().forEach(t => t.stop()); await this.room.disconnect();

@@ -1,8 +1,7 @@
-"""One compiled workflow per process, and a context cache the database itself invalidates."""
+"""Bounded context retrieval and reuse of the compiled chat workflow."""
 import pytest
 
-from app.memory import context as context_module
-from app.memory.context import decoded_utterances
+from app.memory.context import context
 from app.storage.models import Utterance
 from app.workflows.chat_tools import ChatToolsWorkflow
 
@@ -15,46 +14,31 @@ async def _seed(store, sid, count, start=0.0):
             provider_event_id=f'{sid}-{index}'))
 
 
-async def test_context_cache_invalidates_on_insert_and_on_finalisation(store, monkeypatch):
+async def test_context_reads_current_final_and_same_key_corrections(store):
     db, sid = store
-    context_module._DECODED.clear()
-    await _seed(db, sid, 3)
-    reads = []
-    original = db.transcript_payloads
-
-    async def counting(target_sid):
-        reads.append(target_sid)
-        return await original(target_sid)
-
-    monkeypatch.setattr(db, 'transcript_payloads', counting)
-
-    first = await decoded_utterances(db, sid)
-    assert len(first) == 3 and len(reads) == 1
-
-    again = await decoded_utterances(db, sid)
-    assert len(again) == 3
-    assert len(reads) == 1, 'a repeated read must not decode the table again'
-
-    await _seed(db, sid, 1, start=3.0)
-    after_insert = await decoded_utterances(db, sid)
-    assert len(after_insert) == 4 and len(reads) == 2, 'a new utterance must invalidate'
-
-    # Re-finalising an existing row changes the final count, not the row count.
-    await db.execute('UPDATE utterances SET final=0 WHERE meeting_id=? AND start=0', (sid,))
-    await decoded_utterances(db, sid)
-    assert len(reads) == 3, 'a changed final flag must invalidate'
-
-
-async def test_cache_is_bounded(store, monkeypatch):
-    db, sid = store
-    context_module._DECODED.clear()
-    monkeypatch.setattr(context_module, '_DECODED_LIMIT', 2)
     await _seed(db, sid, 1)
-    for name in ('a', 'b', 'c'):
-        await db.create(name, 'meeting', 7200)
-        await _seed(db, name, 1)
-        await decoded_utterances(db, name)
-    assert len(context_module._DECODED) == 2
+    assert 'line 0' in await context(db, sid)
+    await db.execute("""UPDATE utterances SET payload=json_set(payload,'$.text','corrected','$.speaker','Mariam')
+                     WHERE meeting_id=? AND start=0""", (sid,))
+    updated = await context(db, sid)
+    assert 'Mariam: corrected' in updated and 'line 0' not in updated
+    await db.execute('UPDATE utterances SET final=0 WHERE meeting_id=? AND start=0', (sid,))
+    assert 'corrected' not in await context(db, sid)
+
+
+async def test_hour_of_context_keeps_early_topic_and_recent_correction(store):
+    db, sid = store
+    await db.execute('INSERT INTO memory VALUES (?,?,?)', (sid, 'decision', 'Ship the revised design'))
+    for index in range(241):
+        await db.upsert_utterance(Utterance(meeting_id=sid, bot_id='bot-1', participant_id='p1',
+            speaker='Khaled', text='Architecture starts here' if index == 0 else 'meeting discussion ' * 40,
+            start=index * 15, source='recall-live', provider_event_id=str(index)))
+    await db.add_conversation(sid, 'correction', 'user', 'Correction: use the revised architecture.')
+    snapshot = await context(db, sid, 'architecture', limit=3000)
+    assert len(snapshot) <= 3000
+    assert 'Ship the revised design' in snapshot and 'Architecture starts here' in snapshot
+    assert 'Correction: use the revised architecture.' in snapshot
+    assert len(await db.context_utterances(sid, ['architecture'])) <= 40
 
 
 async def test_one_workflow_instance_serves_many_meetings(store):

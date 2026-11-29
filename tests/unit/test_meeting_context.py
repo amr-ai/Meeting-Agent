@@ -75,6 +75,7 @@ async def test_incremental_metadata_updates_do_not_replay_native_conversation(se
         posted = {**payload, 'cursor': 2, 'browser_chat_link': 'single'}
         await link.apply(posted)
         browser_update = agent.chat_ctx.items[-1].text_content
+        assert len(agent.chat_ctx.items) == 1
         assert 'not a request to speak' in browser_update
         assert '"browser_chat_reference_not_a_request": {"latest_link_message": "single"}' in browser_update
         await link.apply(posted)
@@ -240,7 +241,7 @@ async def test_local_link_persists_conversation_without_reading_or_updating_mode
             await link.close()
 
 
-async def test_recall_updates_wait_through_thinking_without_losing_annotations(settings):
+async def test_roster_update_waits_through_thinking_without_replaying_transcript(settings):
     class Agent:
         chat_ctx = llm.ChatContext()
         voice_state = 'thinking'
@@ -267,7 +268,8 @@ async def test_recall_updates_wait_through_thinking_without_losing_annotations(s
         agent.voice_state = 'listening'
         await link.apply(data)
         assert agent.updates == 1 and link.cursor == 1
-        assert 'Earlier question' in agent.chat_ctx.items[-1].text_content
+        assert 'Earlier question' not in agent.chat_ctx.items[-1].text_content
+        assert 'Amr' in agent.chat_ctx.items[-1].text_content
 
 
 def test_console_reports_screen_arrival_and_loss_without_every_frame_spam():

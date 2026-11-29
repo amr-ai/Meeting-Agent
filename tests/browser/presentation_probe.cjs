@@ -11,7 +11,11 @@ async function main() {
     console.log('ready');
     const lines = readline.createInterface({input: process.stdin});
     for await (const command of lines) {
-      if (command === 'quit') break;
+      if (command === 'quit') {
+        lines.close();
+        process.stdin.pause();
+        break;
+      }
       if (command === 'reload') await page.reload();
       if (command === 'closed') {
         await page.waitForFunction(() => document.querySelector('#status').textContent === 'Browser closed');

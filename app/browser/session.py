@@ -125,6 +125,7 @@ class BrowserSession:
         self._current: Snapshot | None = None
         self._revision = 0
         self.recent_actions = []
+        self.tour = None
         self._has_page = False
         self.closed = False
 
@@ -298,6 +299,17 @@ class BrowserSession:
             delta = pixels if direction == 'down' else -pixels
             await self._call('browser_mouse_wheel', {'deltaX': 0, 'deltaY': delta})
             return self._revision
+
+    async def focus_heading(self, revision: int, ref: str) -> Snapshot:
+        async with self._lock:
+            if self._element(revision, ref).role != 'heading':
+                raise BrowserDenied('Select a heading from the current page')
+            self._invalidate()
+            result = await self._transport().focus_heading(ref)
+            output = '\n'.join(part.text for part in result.content if part.type == 'text')
+            if result.isError or _section(output, 'Result').strip().strip('"') != 'heading-in-viewport':
+                raise BrowserError('The section heading could not be verified in the viewport')
+            return await self._snapshot()
 
     async def back(self) -> Snapshot:
         async with self._lock:

@@ -39,6 +39,9 @@ class ParallelTools:
             return {'error': 'No addressed tool operation is authorized'}
         call_id = context.function_call.call_id
         self.prune()
+        if call_id in self.calls:
+            agent.telemetry.emit('parallel_tool_duplicate_ignored', operation=name, call_id=call_id)
+            return ToolResult({'status': 'duplicate'}, reply_required=False)
         record = {'name': name, 'status': 'running', 'stop_serial': agent.gate.stop_serial,
                   'epoch': agent.gate.epoch, 'same_turn': same_turn}
         self.calls[call_id] = record
@@ -72,7 +75,7 @@ class ParallelTools:
                     PROGRESS_DELAY_SECONDS, self.announce_progress, record, call_id, progress, hold)
             result = await work()
             record['status'] = 'done'
-            agent.telemetry.emit('parallel_tool_completed', operation=name)
+            agent.telemetry.emit('parallel_tool_completed', operation=name, call_id=call_id)
             if (record['stop_serial'] != agent.gate.stop_serial or agent.gate.silenced
                     or same_turn and record['epoch'] != agent.gate.epoch):
                 # Keep the result in context, but don't restart speech after "stop".

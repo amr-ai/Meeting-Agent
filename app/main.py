@@ -194,7 +194,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
 
                     app.state.presentations = Presentations()
                 app.state.browser_voice = BrowserVoiceController(app.state.browser_sessions, app.state.store,
-                                                                app.state.archive_repository, app.state.presentations)
+                    app.state.archive_repository, app.state.presentations,
+                    dynamic_visuals=s.dynamic_presentations_available)
                 if s.recall_screenshare_available:
                     from app.browser.recall_share import RecallScreenShares
 
@@ -276,7 +277,8 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
                 'screen_features': {'capture': s.screen_enabled, 'vision': s.screen_enabled and s.vision_enabled,
                                     'passive': s.screen_enabled and s.vision_enabled and s.vision_passive_enabled},
                 'browser_features': {'voice': s.browser_voice_available, 'preview': s.browser_presentation_available,
-                                     'share_to_meeting': s.recall_screenshare_available},
+                                     'share_to_meeting': s.recall_screenshare_available,
+                                     'dynamic_presentations': s.dynamic_presentations_available},
                 'dead_letter_events': failed[0]['count'], 'monitor_errors': app.state.monitor_errors}
 
     @app.get('/bridge', response_class=HTMLResponse)
@@ -523,6 +525,12 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             if names:
                 data['previous_participants'] = names
         archive = await store.archive_info(sid)
+        if previous and archive and app.state.presentations is not None:
+            display = app.state.presentations.channels.get(UUID(archive['id']))
+            if display and display.deck is not None:
+                slide = display.deck.slides[display.slide_index]
+                data['presentation_context'] = {'title': slide.title, 'kind': slide.kind,
+                    'index': display.slide_index + 1, 'count': len(display.deck.slides), 'mode': display.mode}
         if previous and archive and app.state.browser_sessions is not None:
             from app.browser.sandbox import BrowserError
             from app.browser.voice_api import page_evidence
@@ -530,10 +538,17 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             try:
                 browser = app.state.browser_sessions.current(UUID(archive['id']))
                 evidence = page_evidence(browser, await browser.snapshot())
+                evidence['excerpt'] = evidence['excerpt'][:900]
+                evidence['headings'] = evidence['headings'][:8]
+                evidence['links'] = []
                 evidence['recent_actions'] = list(browser.recent_actions)
                 if app.state.presentations is not None:
                     presentation = app.state.presentations.channels.get(UUID(archive['id']))
                     evidence['last_display_revision'] = presentation.latest.version if presentation else None
+                if browser.tour:
+                    evidence['walkthrough'] = {'section': browser.tour.sections[browser.tour.index],
+                                               'index': browser.tour.index + 1, 'count': len(browser.tour.sections),
+                                               'finished': browser.tour.finished, 'requires_explicit_resume': True}
                 data['browser_context'] = evidence
             except BrowserError:
                 pass
@@ -542,11 +557,11 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
         return data
 
     @app.get('/api/meetings/{sid}/live-context', dependencies=[Depends(authorized)])
-    async def live_context(sid: str, after: int = 0):
+    async def live_context(sid: str, after: int = 0, include_messages: bool = True):
         current = await meeting(sid)
         if after < 0:
             raise HTTPException(422, 'Cursor must be nonnegative')
-        data = await app.state.store.live_context(sid, after)
+        data = await app.state.store.live_context(sid, after, include_messages=include_messages)
         if s.screen_enabled:
             data['visual_context'] = app.state.store.screen_context(sid)
         if app.state.browser_voice is not None and current['mode'] == 'meeting':
@@ -554,6 +569,49 @@ def create_app(settings: Settings | None = None, livekit=None, recall=None, chat
             if browser_link is not None:
                 data['browser_chat_link'] = browser_link
         return data
+
+    @app.get('/api/meetings/{sid}/runtime-context', dependencies=[Depends(authorized)])
+    async def runtime_context(sid: UUID):
+        current = await active_voice(str(sid))
+        store = app.state.store
+        archive = await store.archive_info(str(sid))
+        canonical = UUID(archive['id']) if archive else sid
+        result = {'mode': current['mode'], 'meeting_status': current['status'],
+                  'project_linked': bool(archive and archive.get('project_id')),
+                  'archive_consented': bool(archive and archive.get('consented')),
+                  'browser_open': False, 'presentation': {'state': 'unavailable'}}
+        sessions = app.state.browser_sessions
+        if sessions is not None:
+            from app.browser.sandbox import BrowserError
+
+            try:
+                browser = sessions.current(canonical)
+                result['browser_open'] = True
+                if tour := browser.tour:
+                    result['walkthrough'] = {'section': tour.sections[tour.index], 'index': tour.index + 1,
+                                              'count': len(tour.sections), 'paused': tour.paused,
+                                              'finished': tour.finished,
+                                              'revision_current': tour.acknowledged_version == browser.version}
+            except BrowserError:
+                pass
+        shares = app.state.recall_shares
+        if shares is not None:
+            share = shares.shares.get(canonical)
+            if share and share.sid == sid:
+                result['presentation'] = {key: value for key, value in share.result().items() if key != 'error'}
+            else:
+                result['presentation'] = {'state': 'idle'}
+        if app.state.presentations is not None and (display := app.state.presentations.channels.get(canonical)):
+            result['display_mode'] = display.mode
+            result['latest_display_revision'] = display.latest.revision if display.latest.packet else None
+            result['designated_viewer_connected'] = any(viewer.remote == display.remote_required
+                                                        for viewer in display.viewers)
+        if s.screen_enabled:
+            incoming = store.screen_context(str(sid))
+            result['incoming_screen'] = {'connected': bool(incoming.get('connected')),
+                                         'fresh_screens': sum(bool(screen['fresh'])
+                                                              for screen in incoming.get('screens', []))}
+        return result
 
     @app.post('/api/meetings/{sid}/conversation', dependencies=[Depends(authorized)])
     async def conversation(sid: str, body: ConversationRequest):

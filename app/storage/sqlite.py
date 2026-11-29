@@ -362,17 +362,15 @@ class Store:
         rows = await self.rows('SELECT payload FROM utterances WHERE meeting_id=? ORDER BY start', (sid,))
         return [json.loads(row['payload']) for row in rows]
 
-    async def transcript_payloads(self, sid: str) -> list[str]:
-        """Undecoded payloads, so the caller can decode off the event loop."""
-        rows = await self.rows('SELECT payload FROM utterances WHERE meeting_id=? ORDER BY start', (sid,))
-        return [row['payload'] for row in rows]
-
-    async def transcript_stats(self, sid: str) -> tuple[int, float, int]:
-        """Cheap invalidation key for a cached decoded transcript: inserted, re-finalised."""
-        rows = await self.rows('''SELECT COUNT(*) AS count, COALESCE(MAX(start),0) AS last,
-          COALESCE(SUM(final),0) AS finals FROM utterances WHERE meeting_id=?''', (sid,))
-        row = rows[0]
-        return row['count'], row['last'], row['finals']
+    async def context_utterances(self, sid: str, terms: list[str]) -> list[dict]:
+        recent = await self.rows('''SELECT payload FROM utterances WHERE meeting_id=? AND final=1
+            ORDER BY start DESC LIMIT 20''', (sid,))
+        matches = []
+        if terms:
+            predicates = ' OR '.join("instr(lower(json_extract(payload,'$.text')), ?) > 0" for _ in terms)
+            matches = await self.rows(f'''SELECT payload FROM utterances WHERE meeting_id=? AND final=1
+                AND ({predicates}) ORDER BY start DESC LIMIT 20''', (sid, *terms))
+        return [json.loads(payload) for payload in dict.fromkeys(row['payload'] for row in matches + recent)]
 
     async def add_conversation(self, sid: str, event_key: str, role: str, text: str,
                                speaker: str = 'Unknown', participant_id: str | None = None,
@@ -396,7 +394,7 @@ class Store:
         if role in {'user', 'assistant'}:
             self.speech_dirty.add(sid)
 
-    async def live_context(self, sid: str, after: int = 0) -> dict:
+    async def live_context(self, sid: str, after: int = 0, *, include_messages: bool = True) -> dict:
         participants = await self.rows('''SELECT p.id,p.name,COALESCE(s.present,1) AS present,
           COALESCE(s.speaking,0) AS speaking,s.observed FROM participants p
           LEFT JOIN participant_state s ON s.meeting_id=p.meeting_id AND s.id=p.id
@@ -404,8 +402,10 @@ class Store:
         # A stale platform timeline is not proof of who is speaking now.
         speakers = [p for p in participants if p['present'] and p['speaking'] and
                     p['observed'] is not None and time.time() - p['observed'] < 60]
-        messages = await self.rows('''SELECT * FROM conversation WHERE meeting_id=? AND seq>?
-                                   ORDER BY seq LIMIT 100''', (sid, after))
+        messages = []
+        if include_messages:
+            messages = await self.rows('''SELECT * FROM conversation WHERE meeting_id=? AND seq>?
+                                       ORDER BY seq LIMIT 100''', (sid, after))
         return {'participants': participants, 'active_speakers': speakers,
                 'messages': messages, 'cursor': messages[-1]['seq'] if messages else after}
 

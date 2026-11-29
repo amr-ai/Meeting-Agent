@@ -17,8 +17,10 @@ function setup(fetch = async () => { throw Error('Unexpected fetch'); }) {
     async disconnect() { this.disconnected = true; }
     removeAllListeners() {}
   }
-  const context = vm.createContext({Room, RoomEvent:{}, Track:{Source:{Microphone:'microphone'}},
-    ParticipantKind:{}, AudioLatencyProbe:class {}, TextEncoder, console, fetch,
+  const events = new Proxy({}, {get:(_target, name) => name});
+  const context = vm.createContext({Room, RoomEvent:events,
+    Track:{Source:{Microphone:'microphone',Unknown:'unknown'}, Kind:{Audio:'audio'}},
+    ParticipantKind:{AGENT:'agent'}, AudioLatencyProbe:class {}, TextEncoder, console, fetch,
     document:{querySelector:() => ({})}, navigator:{mediaDevices:{}},
     setTimeout:fn => { timers.push(fn); return 1; }, clearTimeout:() => {},
     setInterval:() => 1, clearInterval:() => {}});
@@ -172,6 +174,42 @@ test('agent output starts even when the SDK audio unlock rejects', async () => {
   assert.deepEqual(stages,['attached','playing']);
   assert.equal(c.audio.muted,false);
   assert.equal(c.audio.volume,1);
+});
+
+test('replacement audio attaches from the subscription event before the publication is populated', async () => {
+  const {connection:c} = setup();
+  const callbacks = new Map();
+  c.room.on = (name, handler) => callbacks.set(name, handler);
+  c.audio.addEventListener = () => {};
+  c.credentials = async () => ({});
+  c.publishInput = async () => {};
+  c.agentIdentity = 'replacement';
+  c.attach = track => { c.attached = track; };
+  await c.connect();
+  const audio = {};
+  const publication = {kind:'audio', source:'unknown', trackName:'roomio_audio'};
+  const subscribed = callbacks.get('TrackSubscribed');
+  subscribed(audio, publication, {identity:'outgoing',kind:'agent'});
+  subscribed(audio, {...publication,trackName:'other'}, {identity:'replacement',kind:'agent'});
+  assert.equal(c.attached,null);
+  subscribed(audio, publication, {identity:'replacement',kind:'agent'});
+  assert.equal(c.attached,audio);
+});
+
+test('output watcher reconciles a late track without reconnecting or republishing input', async () => {
+  const {connection:c,timers} = setup();
+  c.agentIdentity = 'replacement';
+  c.attach = track => { c.attached = track; };
+  c.watchAgentOutput();
+  timers.shift()();
+  const track = {};
+  c.room.remoteParticipants.set(c.agentIdentity, {identity:c.agentIdentity,kind:'agent',
+    trackPublications:new Map([['output',{kind:'audio',source:'microphone',track,setSubscribed:() => {}}]])});
+  timers.shift()();
+  assert.equal(c.attached,track);
+  assert.equal(timers.length,0);
+  assert.equal(c.inputTrack,undefined);
+  assert.equal(c.room.connections,undefined);
 });
 
 test('blocked playback retries on the same track without recapturing the microphone', async () => {

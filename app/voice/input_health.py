@@ -60,7 +60,9 @@ class InputHealth:
         except (ValueError, TypeError):
             return
         stage = event.get('stage') if isinstance(event, dict) else None
-        if not isinstance(stage, str) or stage not in {'attached', 'playing', 'blocked', 'paused', 'detached'}:
+        if not isinstance(stage, str) or stage not in {
+            'attached', 'playing', 'blocked', 'paused', 'detached', 'subscription_failed', 'track_wait_timeout',
+        }:
             return
         ready = event.get('ready')
         self.agent.telemetry.emit('browser_output_audio', stage_name=stage,

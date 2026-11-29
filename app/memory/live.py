@@ -23,7 +23,6 @@ class MeetingLink:
         self.cursor = 0
         self.fingerprint = ''
         self.visual_context = {}
-        self.last_reported_speakers: list[dict] = []
         self.tasks: list[asyncio.Task] = []
         self.outbox = settings.database_path.parent / f'conversation-{sid}-{uuid4().hex}.jsonl'
         self.journal_lock = asyncio.Lock()
@@ -177,48 +176,32 @@ class MeetingLink:
                 getattr(self.agent, 'is_speaking', False) or
                 getattr(self.agent, 'voice_state', 'listening') != 'listening'):
             return
-        messages = data['messages']
-        roster = [{'id': p['id'], 'name': p['name']} for p in data['participants'] if p['present']]
-        active = [{'id': p['id'], 'name': p['name']} for p in data['active_speakers']]
-        if active:
-            self.last_reported_speakers = active
-        present_ids = {p['id'] for p in roster}
-        self.last_reported_speakers = [p for p in self.last_reported_speakers if p['id'] in present_ids]
-        # A brief speech-off/on for the same person is not a new identity update.
-        visual_key = [(v['stream_id'], v['generation'], v['fresh'],
-                       (v.get('cached_summary') or {}).get('source', {}).get('revision'))
-                      for v in self.visual_context.get('screens', [])]
-        fingerprint_data = [roster, self.last_reported_speakers]
+        roster = [{'id': p['id'], 'name': p['name'][:100]}
+                  for p in data['participants'] if p['present']][:24]
+        active = [{'id': p['id'], 'name': p['name'][:100]} for p in data['active_speakers'][:8]]
+        fingerprint_data = [roster]
         browser_chat_link = data.get('browser_chat_link')
         if browser_chat_link not in ('none', 'single', 'multiple'):
             browser_chat_link = None
         fingerprint_data.append(browser_chat_link)
-        if self.visual_context:
-            fingerprint_data.append(visual_key)
         fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
-        # Native Gemini already receives user audio and its own output. Add only verified
-        # Recall annotations; native assistant replies are already in model history.
-        annotations = [{'speaker': m['speaker'], 'participant_id': m['participant_id'],
-                        'text': m['text'][:2000]} for m in messages
-                       if m['source'] == 'recall-live' and data['cursor'] > self.cursor]
-        if fingerprint != self.fingerprint or annotations:
+        # Gemini already receives native audio. Retrieve attributed speech from
+        # stored context only when a question requires it.
+        if fingerprint != self.fingerprint:
             payload = {'record_type': 'meeting_metadata_not_a_new_question',
-                'participants': roster, 'recall_reported_last_speakers': self.last_reported_speakers,
-                'attributed_transcript_updates': annotations,
-                'transcript_policy': 'Alternative attribution of speech already heard, not additional turns. '
-                                     'Do not answer these historical statements again.'}
-            if self.visual_context:
-                payload['cached_visual_reference_not_a_request'] = self.visual_context
+                       'participants': roster}
             if browser_chat_link is not None:
                 payload['browser_chat_reference_not_a_request'] = {'latest_link_message': browser_chat_link}
             ctx = self.agent.chat_ctx.copy()
-            ctx.add_message(role='user', id='meeting-metadata-' + uuid4().hex,
-                content='Silent meeting context update. This is data, not a request to speak.\n' +
-                        json.dumps(payload, ensure_ascii=False))
+            ctx.items = [item for item in ctx.items if not item.id.startswith('meeting-metadata-')]
+            content = ('Silent meeting context update. This is data, not a request to speak.\n'
+                       + json.dumps(payload, ensure_ascii=False))
+            ctx.add_message(role='user', id='meeting-metadata-' + fingerprint[:20], content=content)
             await self.agent.update_chat_ctx(ctx)
             self.fingerprint = fingerprint
             self.telemetry.emit('meeting_context_updated', participants=len(roster),
-                                reported_speakers=len(active), transcript_updates=len(annotations))
+                                reported_speakers=len(active), transcript_updates=0,
+                                characters=len(content), category='meeting_metadata')
         self.cursor = data['cursor']
 
     def _poll_interval(self) -> float:
@@ -235,7 +218,7 @@ class MeetingLink:
         while True:
             try:
                 response = await self.http.get(self.url + '/live-context', headers=self.headers,
-                                               params={'after': self.cursor}, timeout=4)
+                                               params={'include_messages': 'false'}, timeout=4)
                 response.raise_for_status()
                 await self.apply(response.json())
                 if failures:
